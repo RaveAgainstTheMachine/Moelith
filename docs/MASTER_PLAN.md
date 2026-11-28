@@ -66,7 +66,7 @@ Every milestone is validated on real open-weight checkpoints — never toy synth
 - [x] Implement draft generator (`NgramDraftModel`) + **expert-coalesced batched verifier** + **adaptive speculation depth controller** + **compute-where-it-lives dispatcher** + batched CPU/CUDA `Q4_K` GEMM kernels.
 - **Exit Gate:**
   - Reproducible Phase 2 benchmarks committed to `docs/benchmarks/phase2-coalesced-rtx4090.md` & `phase2-coalesced-baseline.csv`.
-  - Verified **10.42× NVMe bytes reduction** (`243.7 MB` → `23.4 MB`), **8.00× expert coalescing**, and **`0.000e0` KL-div** across **38/38** workspace tests (`./scripts/preflight.sh` clean).
+  - Verified **8.92× NVMe bytes reduction** (`204,689,408` → `22,937,600` B; `204.7 MB` → `22.9 MB`), **8.72× fewer NVMe reads** (`506` → `58`), and **8.00× expert coalescing** on synthetic 4-layer, 32-expert `Q4_K` MoE workload across **38/38** workspace tests (`./scripts/preflight.sh` clean).
 
 ### Phase 3: Bit-Sliced Quantization & 1M+ Tiered KV (`v0.3.0` — Complete)
 - [x] Author RFC-0005 (`BS2+2` Bit-Sliced Quantization & Entropy-Gated Streaming).

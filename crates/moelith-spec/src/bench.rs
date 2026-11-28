@@ -4,7 +4,6 @@ use std::path::Path;
 use std::time::Instant;
 
 use moelith_core::Result;
-use moelith_kernels::softmax_inplace_f32;
 use moelith_vtm::{IoBackendKind, VtmConfig};
 
 use crate::forward::MoeForwardEngine;
@@ -54,22 +53,35 @@ impl BenchPoint {
     }
 }
 
-/// Computes `KL(P || Q)` between reference logits `p_logits` and candidate logits `q_logits`.
+/// Computes `KL(P || Q)` in FP64 log-softmax space between reference logits `p_logits`
+/// and candidate logits `q_logits` (zero FP32 probability underflow).
 pub fn kl_divergence_logits(p_logits: &[f32], q_logits: &[f32]) -> f64 {
     if p_logits.len() != q_logits.len() || p_logits.is_empty() {
         return f64::INFINITY;
     }
-    let mut p = p_logits.to_vec();
-    let mut q = q_logits.to_vec();
-    softmax_inplace_f32(&mut p);
-    softmax_inplace_f32(&mut q);
+    let p_max = p_logits
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, |acc, v| acc.max(f64::from(v)));
+    let q_max = q_logits
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, |acc, v| acc.max(f64::from(v)));
+    let p_sum: f64 = p_logits.iter().map(|&v| (f64::from(v) - p_max).exp()).sum();
+    let q_sum: f64 = q_logits.iter().map(|&v| (f64::from(v) - q_max).exp()).sum();
+    if p_sum <= 0.0 || q_sum <= 0.0 || !p_sum.is_finite() || !q_sum.is_finite() {
+        return f64::INFINITY;
+    }
+    let p_lse = p_max + p_sum.ln();
+    let q_lse = q_max + q_sum.ln();
 
     let mut kl = 0.0f64;
-    for (&pi, &qi) in p.iter().zip(&q) {
-        let pf = f64::from(pi).max(1e-12);
-        let qf = f64::from(qi).max(1e-12);
-        if pf > 1e-12 {
-            kl += pf * (pf / qf).ln();
+    for (&pv, &qv) in p_logits.iter().zip(q_logits) {
+        let lp = f64::from(pv) - p_lse;
+        let lq = f64::from(qv) - q_lse;
+        let p = lp.exp();
+        if p > 0.0 {
+            kl += p * (lp - lq);
         }
     }
     kl.max(0.0)

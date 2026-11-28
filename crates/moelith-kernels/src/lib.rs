@@ -648,8 +648,52 @@ pub fn softmax_inplace_f32(logits: &mut [f32]) {
     }
 }
 
-/// Unified quantized/dense GEMV dispatcher supporting `F32` (0), `F16` (1), `Q4_0` (2),
-/// `Q8_0` (8), `Q4_K` (12), `Q6_K` (14), and `BF16` (30).
+/// GGML tensor type IDs supported by [`gemv_ggml_bytes`].
+pub const SUPPORTED_GEMV_TYPES: &[u32] = &[0, 1, 2, 8, 12, 13, 14, 20, 23, 30];
+
+/// GGML tensor type IDs supported by [`dequant_ggml_row`].
+pub const SUPPORTED_ROW_TYPES: &[u32] = &[0, 1, 8, 12, 14, 30];
+
+/// Human-readable GGML tensor type name for diagnostics and GGUF auditing.
+pub const fn ggml_type_name(ggml_type: u32) -> &'static str {
+    match ggml_type {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        9 => "Q8_1",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        15 => "Q8_K",
+        16 => "IQ2_XXS",
+        17 => "IQ2_XS",
+        18 => "IQ3_XXS",
+        19 => "IQ1_S",
+        20 => "IQ4_NL",
+        21 => "IQ3_S",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        24 => "I8",
+        25 => "I16",
+        26 => "I32",
+        27 => "I64",
+        28 => "F64",
+        29 => "IQ1_M",
+        30 => "BF16",
+        34 => "TQ1_0",
+        35 => "TQ2_0",
+        39 => "MXFP4",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Unified quantized/dense GEMV dispatcher supporting every ID in [`SUPPORTED_GEMV_TYPES`].
 #[allow(clippy::too_many_lines)]
 pub fn gemv_ggml_bytes(
     ggml_type: u32,
@@ -1390,6 +1434,48 @@ mod tests {
             cuda_dequant_q4_k_gemv(&blocks, &x, &mut gpu_q4, rows, n).unwrap();
             assert!(max_abs_err(&ref_q4, &gpu_q4).unwrap() < 1e-3);
             assert!(cosine_similarity(&ref_q4, &gpu_q4).unwrap() > 0.999_99);
+        }
+    }
+
+    #[test]
+    fn supported_ggml_type_consts_match_dispatchers_exhaustively() {
+        let cols = 256usize;
+        let rows = 1usize;
+        let buf = vec![0u8; rows * cols * 4];
+        let x = vec![0.0f32; cols];
+        let mut gemv_out = vec![0.0f32; rows];
+        let mut row_out = vec![0.0f32; cols];
+
+        for ggml_type in 0u32..=40 {
+            let gemv_res = gemv_ggml_bytes(ggml_type, &buf, &x, &mut gemv_out, rows, cols);
+            if SUPPORTED_GEMV_TYPES.contains(&ggml_type) {
+                assert!(
+                    gemv_res.is_ok(),
+                    "SUPPORTED_GEMV_TYPES includes {ggml_type} ({}) but gemv_ggml_bytes failed: {gemv_res:?}",
+                    ggml_type_name(ggml_type)
+                );
+            } else {
+                assert!(
+                    matches!(gemv_res, Err(MoelithError::Unsupported(_))),
+                    "unlisted ggml_type {ggml_type} ({}) should return Unsupported in gemv_ggml_bytes, got: {gemv_res:?}",
+                    ggml_type_name(ggml_type)
+                );
+            }
+
+            let row_res = dequant_ggml_row(ggml_type, &buf, 0, cols, &mut row_out);
+            if SUPPORTED_ROW_TYPES.contains(&ggml_type) {
+                assert!(
+                    row_res.is_ok(),
+                    "SUPPORTED_ROW_TYPES includes {ggml_type} ({}) but dequant_ggml_row failed: {row_res:?}",
+                    ggml_type_name(ggml_type)
+                );
+            } else {
+                assert!(
+                    matches!(row_res, Err(MoelithError::Unsupported(_))),
+                    "unlisted ggml_type {ggml_type} ({}) should return Unsupported in dequant_ggml_row, got: {row_res:?}",
+                    ggml_type_name(ggml_type)
+                );
+            }
         }
     }
 }
