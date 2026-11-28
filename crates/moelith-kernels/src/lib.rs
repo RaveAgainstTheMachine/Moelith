@@ -1,5 +1,5 @@
-//! Compute micro-kernel FFI boundary (CUDA C++/PTX, Metal MSL, CPU AVX-512/AMX/NEON)
-//! and deterministic FP32 reference oracles for numerical parity testing.
+//! Compute micro-kernel FFI boundary (CUDA C++/PTX, Metal MSL, CPU C11 SIMD)
+//! and deterministic FP32 reference oracles for numerical parity testing (`AGENTS.md` §3).
 
 use moelith_core::{MoelithError, Result};
 
@@ -10,6 +10,142 @@ pub enum KernelBackend {
     CpuSimd,
     Cuda,
     Metal,
+}
+
+unsafe extern "C" {
+    fn moelith_cpu_rms_norm_f32(
+        x: *const f32,
+        weight: *const f32,
+        eps: f32,
+        out: *mut f32,
+        n: usize,
+    ) -> i32;
+    fn moelith_cpu_silu_mul_f32(gate: *const f32, up: *const f32, out: *mut f32, n: usize) -> i32;
+    fn moelith_cpu_rope_f32(
+        vec: *mut f32,
+        n_heads: usize,
+        head_dim: usize,
+        pos: u32,
+        freq_base: f32,
+    ) -> i32;
+    fn moelith_cpu_gemv_f32(
+        weights: *const f32,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
+    fn moelith_cpu_dequant_q8_0_gemv(
+        blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
+    fn moelith_cpu_dequant_q4_k_gemv(
+        blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
+    fn moelith_cpu_gqa_attention_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out: *mut f32,
+        n_q_heads: usize,
+        n_kv_heads: usize,
+        seq_len: usize,
+        head_dim: usize,
+    ) -> i32;
+}
+
+#[cfg(moelith_has_cuda)]
+unsafe extern "C" {
+    fn moelith_cuda_rms_norm_f32_host(
+        x: *const f32,
+        weight: *const f32,
+        eps: f32,
+        out: *mut f32,
+        n: usize,
+    ) -> i32;
+    fn moelith_cuda_silu_mul_f32_host(
+        gate: *const f32,
+        up: *const f32,
+        out: *mut f32,
+        n: usize,
+    ) -> i32;
+    fn moelith_cuda_dequant_q4_k_gemv_host(
+        blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
+}
+
+/// Returns true if native CUDA kernels were compiled into this binary.
+pub const fn has_cuda_kernels() -> bool {
+    cfg!(moelith_has_cuda)
+}
+
+/// Converts IEEE-754 binary16 bits to `f32`.
+pub fn fp16_bits_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let mut exp = u32::from((h >> 10) & 0x1F);
+    let mut mant = u32::from(h & 0x03FF);
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            exp = 1;
+            while (mant & 0x0400) == 0 {
+                mant <<= 1;
+                exp -= 1;
+            }
+            mant &= 0x03FF;
+            sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Computes `max_i |a_i - b_i|` between two slices.
+pub fn max_abs_err(a: &[f32], b: &[f32]) -> Result<f32> {
+    if a.len() != b.len() || a.is_empty() {
+        return Err(MoelithError::InvalidArg("slice length mismatch".into()));
+    }
+    Ok(a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max))
+}
+
+/// Computes cosine similarity between two non-zero vectors.
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f64> {
+    if a.len() != b.len() || a.is_empty() {
+        return Err(MoelithError::InvalidArg("slice length mismatch".into()));
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        let fx = f64::from(x);
+        let fy = f64::from(y);
+        dot += fx * fy;
+        na += fx * fx;
+        nb += fy * fy;
+    }
+    let denom = (na * nb).sqrt();
+    if denom == 0.0 {
+        return Ok(1.0);
+    }
+    Ok(dot / denom)
 }
 
 /// Deterministic FP32 reference dot product used as ground-truth oracle for native kernels.
@@ -43,9 +179,382 @@ pub fn reference_rms_norm_f32(x: &[f32], weight: &[f32], eps: f32, out: &mut [f3
     Ok(())
 }
 
+/// Deterministic FP32 reference `SwiGLU` (`silu(gate) * up`) oracle.
+pub fn reference_silu_mul_f32(gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<()> {
+    if gate.len() != up.len() || gate.len() != out.len() || gate.is_empty() {
+        return Err(MoelithError::InvalidArg(
+            "silu_mul buffers must be non-empty and equal length".into(),
+        ));
+    }
+    for ((&g, &u), o) in gate.iter().zip(up).zip(out.iter_mut()) {
+        let fg = f64::from(g);
+        let sig = 1.0 / (1.0 + (-fg).exp());
+        *o = (fg * sig * f64::from(u)) as f32;
+    }
+    Ok(())
+}
+
+/// Deterministic FP32 reference `Q4_K` dequantize + GEMV oracle.
+pub fn reference_dequant_q4_k_gemv(
+    blocks: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(256) {
+        return Err(MoelithError::InvalidArg(
+            "Q4_K cols must be a non-zero multiple of 256".into(),
+        ));
+    }
+    let bpr = cols / 256;
+    if blocks.len() < rows * bpr * 144 || x.len() != cols || out.len() != rows {
+        return Err(MoelithError::InvalidArg("Q4_K buffer size mismatch".into()));
+    }
+    for (r, out_val) in out.iter_mut().enumerate().take(rows) {
+        let row_bytes = &blocks[r * bpr * 144..(r + 1) * bpr * 144];
+        let mut acc = 0.0f64;
+        for b in 0..bpr {
+            let blk = &row_bytes[b * 144..(b + 1) * 144];
+            let d = f64::from(fp16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+            let dmin = f64::from(fp16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]])));
+            let scales = &blk[4..16];
+            let qs = &blk[16..144];
+            let xb = &x[b * 256..(b + 1) * 256];
+            for group in 0..4usize {
+                let is = group * 2;
+                let (sc1, m1) = get_scale_min_k4(is, scales);
+                let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+                let d1 = d * f64::from(sc1);
+                let min1 = dmin * f64::from(m1);
+                let d2 = d * f64::from(sc2);
+                let min2 = dmin * f64::from(m2);
+                let q = &qs[group * 32..(group + 1) * 32];
+                for l in 0..32 {
+                    acc += (d1 * f64::from(q[l] & 0x0F) - min1) * f64::from(xb[group * 64 + l]);
+                    acc += (d2 * f64::from(q[l] >> 4) - min2) * f64::from(xb[group * 64 + 32 + l]);
+                }
+            }
+        }
+        *out_val = acc as f32;
+    }
+    Ok(())
+}
+
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+/// Safe wrapper over C11 CPU `RMSNorm` kernel.
+pub fn cpu_rms_norm_f32(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<()> {
+    if x.len() != weight.len() || x.len() != out.len() || x.is_empty() {
+        return Err(MoelithError::InvalidArg("rms_norm length mismatch".into()));
+    }
+    // SAFETY: All slices are valid and share exact length `x.len()`.
+    let rc = unsafe {
+        moelith_cpu_rms_norm_f32(x.as_ptr(), weight.as_ptr(), eps, out.as_mut_ptr(), x.len())
+    };
+    if rc != 0 {
+        return Err(MoelithError::InvalidArg(format!("cpu_rms_norm rc={rc}")));
+    }
+    Ok(())
+}
+
+/// Safe wrapper over C11 CPU `SwiGLU` (`silu(gate) * up`) kernel.
+pub fn cpu_silu_mul_f32(gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<()> {
+    if gate.len() != up.len() || gate.len() != out.len() || gate.is_empty() {
+        return Err(MoelithError::InvalidArg("silu_mul length mismatch".into()));
+    }
+    // SAFETY: All slices share exact length `gate.len()`.
+    let rc = unsafe {
+        moelith_cpu_silu_mul_f32(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), gate.len())
+    };
+    if rc != 0 {
+        return Err(MoelithError::InvalidArg(format!("cpu_silu_mul rc={rc}")));
+    }
+    Ok(())
+}
+
+/// Safe wrapper over C11 CPU `NeoX` half-split `RoPE` kernel.
+pub fn cpu_rope_f32(
+    vec: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    pos: u32,
+    freq_base: f32,
+) -> Result<()> {
+    if n_heads == 0
+        || head_dim == 0
+        || !head_dim.is_multiple_of(2)
+        || vec.len() != n_heads * head_dim
+    {
+        return Err(MoelithError::InvalidArg("rope dimensions mismatch".into()));
+    }
+    // SAFETY: `vec` contains `n_heads * head_dim` valid `f32` elements.
+    let rc = unsafe { moelith_cpu_rope_f32(vec.as_mut_ptr(), n_heads, head_dim, pos, freq_base) };
+    if rc != 0 {
+        return Err(MoelithError::InvalidArg(format!("cpu_rope rc={rc}")));
+    }
+    Ok(())
+}
+
+/// Safe wrapper over C11 CPU FP32 GEMV kernel.
+pub fn cpu_gemv_f32(
+    weights: &[f32],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    if rows == 0
+        || cols == 0
+        || weights.len() != rows * cols
+        || x.len() != cols
+        || out.len() != rows
+    {
+        return Err(MoelithError::InvalidArg("gemv dimensions mismatch".into()));
+    }
+    // SAFETY: Slices match exact `rows * cols`, `cols`, and `rows` bounds.
+    let rc =
+        unsafe { moelith_cpu_gemv_f32(weights.as_ptr(), x.as_ptr(), out.as_mut_ptr(), rows, cols) };
+    if rc != 0 {
+        return Err(MoelithError::InvalidArg(format!("cpu_gemv rc={rc}")));
+    }
+    Ok(())
+}
+
+/// Safe wrapper over C11 CPU `Q8_0` dequantize + GEMV kernel.
+pub fn cpu_dequant_q8_0_gemv(
+    blocks: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(32) {
+        return Err(MoelithError::InvalidArg(
+            "Q8_0 cols must be multiple of 32".into(),
+        ));
+    }
+    if blocks.len() < rows * (cols / 32) * 34 || x.len() != cols || out.len() != rows {
+        return Err(MoelithError::InvalidArg("Q8_0 buffer mismatch".into()));
+    }
+    // SAFETY: Bounds verified above.
+    let rc = unsafe {
+        moelith_cpu_dequant_q8_0_gemv(blocks.as_ptr(), x.as_ptr(), out.as_mut_ptr(), rows, cols)
+    };
+    if rc != 0 {
+        return Err(MoelithError::InvalidArg(format!("cpu_q8_0 rc={rc}")));
+    }
+    Ok(())
+}
+
+/// Safe wrapper over C11 CPU `Q4_K` dequantize + GEMV kernel.
+pub fn cpu_dequant_q4_k_gemv(
+    blocks: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(256) {
+        return Err(MoelithError::InvalidArg(
+            "Q4_K cols must be multiple of 256".into(),
+        ));
+    }
+    if blocks.len() < rows * (cols / 256) * 144 || x.len() != cols || out.len() != rows {
+        return Err(MoelithError::InvalidArg("Q4_K buffer mismatch".into()));
+    }
+    // SAFETY: Bounds verified above.
+    let rc = unsafe {
+        moelith_cpu_dequant_q4_k_gemv(blocks.as_ptr(), x.as_ptr(), out.as_mut_ptr(), rows, cols)
+    };
+    if rc != 0 {
+        return Err(MoelithError::InvalidArg(format!("cpu_q4_k rc={rc}")));
+    }
+    Ok(())
+}
+
+/// Safe wrapper over C11 CPU single-token Grouped-Query Attention (GQA) decode kernel.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_gqa_attention_f32(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    out: &mut [f32],
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    seq_len: usize,
+    head_dim: usize,
+) -> Result<()> {
+    if n_q_heads == 0
+        || n_kv_heads == 0
+        || seq_len == 0
+        || head_dim == 0
+        || !n_q_heads.is_multiple_of(n_kv_heads)
+    {
+        return Err(MoelithError::InvalidArg("invalid GQA dimensions".into()));
+    }
+    if q.len() != n_q_heads * head_dim
+        || out.len() != n_q_heads * head_dim
+        || k_cache.len() != seq_len * n_kv_heads * head_dim
+        || v_cache.len() != seq_len * n_kv_heads * head_dim
+    {
+        return Err(MoelithError::InvalidArg("GQA buffer size mismatch".into()));
+    }
+    // SAFETY: All slice lengths checked above.
+    let rc = unsafe {
+        moelith_cpu_gqa_attention_f32(
+            q.as_ptr(),
+            k_cache.as_ptr(),
+            v_cache.as_ptr(),
+            out.as_mut_ptr(),
+            n_q_heads,
+            n_kv_heads,
+            seq_len,
+            head_dim,
+        )
+    };
+    if rc != 0 {
+        return Err(MoelithError::InvalidArg(format!("cpu_gqa rc={rc}")));
+    }
+    Ok(())
+}
+
+/// Safe wrapper over native CUDA `RMSNorm` kernel (returns `Unsupported` when built without CUDA).
+pub fn cuda_rms_norm_f32(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<()> {
+    #[cfg(moelith_has_cuda)]
+    {
+        if x.len() != weight.len() || x.len() != out.len() || x.is_empty() {
+            return Err(MoelithError::InvalidArg("rms_norm length mismatch".into()));
+        }
+        // SAFETY: Slice lengths verified above.
+        let rc = unsafe {
+            moelith_cuda_rms_norm_f32_host(
+                x.as_ptr(),
+                weight.as_ptr(),
+                eps,
+                out.as_mut_ptr(),
+                x.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(MoelithError::Io(std::io::Error::other(format!(
+                "cuda_rms_norm failed rc={rc}"
+            ))));
+        }
+        Ok(())
+    }
+    #[cfg(not(moelith_has_cuda))]
+    {
+        let _ = (x, weight, eps, out);
+        Err(MoelithError::Unsupported(
+            "CUDA kernels not compiled".into(),
+        ))
+    }
+}
+
+/// Safe wrapper over native CUDA `SwiGLU` (`silu(gate) * up`) kernel.
+pub fn cuda_silu_mul_f32(gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<()> {
+    #[cfg(moelith_has_cuda)]
+    {
+        if gate.len() != up.len() || gate.len() != out.len() || gate.is_empty() {
+            return Err(MoelithError::InvalidArg("silu_mul length mismatch".into()));
+        }
+        // SAFETY: Slice lengths verified above.
+        let rc = unsafe {
+            moelith_cuda_silu_mul_f32_host(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), gate.len())
+        };
+        if rc != 0 {
+            return Err(MoelithError::Io(std::io::Error::other(format!(
+                "cuda_silu_mul failed rc={rc}"
+            ))));
+        }
+        Ok(())
+    }
+    #[cfg(not(moelith_has_cuda))]
+    {
+        let _ = (gate, up, out);
+        Err(MoelithError::Unsupported(
+            "CUDA kernels not compiled".into(),
+        ))
+    }
+}
+
+/// Safe wrapper over native CUDA `Q4_K` dequantize + GEMV kernel.
+pub fn cuda_dequant_q4_k_gemv(
+    blocks: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    #[cfg(moelith_has_cuda)]
+    {
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(256) {
+            return Err(MoelithError::InvalidArg(
+                "Q4_K cols must be multiple of 256".into(),
+            ));
+        }
+        if blocks.len() < rows * (cols / 256) * 144 || x.len() != cols || out.len() != rows {
+            return Err(MoelithError::InvalidArg("Q4_K buffer mismatch".into()));
+        }
+        // SAFETY: Bounds verified above.
+        let rc = unsafe {
+            moelith_cuda_dequant_q4_k_gemv_host(
+                blocks.as_ptr(),
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                rows,
+                cols,
+            )
+        };
+        if rc != 0 {
+            return Err(MoelithError::Io(std::io::Error::other(format!(
+                "cuda_q4_k failed rc={rc}"
+            ))));
+        }
+        Ok(())
+    }
+    #[cfg(not(moelith_has_cuda))]
+    {
+        let _ = (blocks, x, out, rows, cols);
+        Err(MoelithError::Unsupported(
+            "CUDA kernels not compiled".into(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_q4_k_blocks(rows: usize, cols: usize) -> Vec<u8> {
+        let bpr = cols / 256;
+        let mut buf = vec![0u8; rows * bpr * 144];
+        for r in 0..rows {
+            for b in 0..bpr {
+                let off = (r * bpr + b) * 144;
+                // d = 0.5 (fp16 0x3800), dmin = 0.25 (fp16 0x3400)
+                buf[off..off + 2].copy_from_slice(&0x3800u16.to_le_bytes());
+                buf[off + 2..off + 4].copy_from_slice(&0x3400u16.to_le_bytes());
+                for s in 0..12 {
+                    buf[off + 4 + s] = ((r * 7 + b * 3 + s + 1) & 0x3F) as u8;
+                }
+                for q in 0..128 {
+                    buf[off + 16 + q] = ((r * 13 + b * 5 + q) & 0xFF) as u8;
+                }
+            }
+        }
+        buf
+    }
 
     #[test]
     fn reference_rms_norm_matches_analytic_values() {
@@ -56,5 +565,54 @@ mod tests {
         let rms = (12.5f32).sqrt();
         assert!((out[0] - 3.0 / rms).abs() < 1e-6);
         assert!((out[1] - 8.0 / rms).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cpu_and_cuda_kernels_match_fp32_reference_within_1e4() {
+        let n = 512usize;
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.013 - 2.5).sin()).collect();
+        let w: Vec<f32> = (0..n).map(|i| 0.5 + ((i as f32) * 0.017).cos()).collect();
+        let up: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.021).cos()).collect();
+
+        // 1. RMSNorm parity
+        let mut ref_rms = vec![0.0f32; n];
+        let mut cpu_rms = vec![0.0f32; n];
+        reference_rms_norm_f32(&x, &w, 1e-6, &mut ref_rms).unwrap();
+        cpu_rms_norm_f32(&x, &w, 1e-6, &mut cpu_rms).unwrap();
+        assert!(max_abs_err(&ref_rms, &cpu_rms).unwrap() < 1e-6);
+
+        // 2. SwiGLU parity
+        let mut ref_silu = vec![0.0f32; n];
+        let mut cpu_silu = vec![0.0f32; n];
+        reference_silu_mul_f32(&x, &up, &mut ref_silu).unwrap();
+        cpu_silu_mul_f32(&x, &up, &mut cpu_silu).unwrap();
+        assert!(max_abs_err(&ref_silu, &cpu_silu).unwrap() < 1e-6);
+
+        // 3. Q4_K GEMV parity
+        let rows = 16;
+        let blocks = make_q4_k_blocks(rows, n);
+        let mut ref_q4 = vec![0.0f32; rows];
+        let mut cpu_q4 = vec![0.0f32; rows];
+        reference_dequant_q4_k_gemv(&blocks, &x, &mut ref_q4, rows, n).unwrap();
+        cpu_dequant_q4_k_gemv(&blocks, &x, &mut cpu_q4, rows, n).unwrap();
+        assert!(max_abs_err(&ref_q4, &cpu_q4).unwrap() < 1e-5);
+        assert!(cosine_similarity(&ref_q4, &cpu_q4).unwrap() > 0.999_999);
+
+        // 4. Native RTX 4090 CUDA kernel parity (when built with nvcc)
+        if has_cuda_kernels() {
+            let mut gpu_rms = vec![0.0f32; n];
+            cuda_rms_norm_f32(&x, &w, 1e-6, &mut gpu_rms).unwrap();
+            assert!(max_abs_err(&ref_rms, &gpu_rms).unwrap() < 1e-4);
+            assert!(cosine_similarity(&ref_rms, &gpu_rms).unwrap() > 0.999_999);
+
+            let mut gpu_silu = vec![0.0f32; n];
+            cuda_silu_mul_f32(&x, &up, &mut gpu_silu).unwrap();
+            assert!(max_abs_err(&ref_silu, &gpu_silu).unwrap() < 1e-4);
+
+            let mut gpu_q4 = vec![0.0f32; rows];
+            cuda_dequant_q4_k_gemv(&blocks, &x, &mut gpu_q4, rows, n).unwrap();
+            assert!(max_abs_err(&ref_q4, &gpu_q4).unwrap() < 1e-3);
+            assert!(cosine_similarity(&ref_q4, &gpu_q4).unwrap() > 0.999_99);
+        }
     }
 }

@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description.workspace = true
 
+[lib]
+name = "moelith_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "moelith"
 path = "src/main.rs"
@@ -14,9 +18,17 @@ path = "src/main.rs"
 name = "moelith-pack"
 path = "src/bin/moelith-pack.rs"
 
+[[bin]]
+name = "moelithd"
+path = "src/bin/moelithd.rs"
+
 [dependencies]
 moelith-core = { path = "../moelith-core" }
 moelith-format = { path = "../moelith-format" }
+moelith-kernels = { path = "../moelith-kernels" }
+moelith-vtm = { path = "../moelith-vtm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [lints]
 workspace = true

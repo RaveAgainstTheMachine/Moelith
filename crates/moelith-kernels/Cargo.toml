@@ -7,5 +7,8 @@ license.workspace = true
 [dependencies]
 moelith-core = { path = "../moelith-core" }
 
+[build-dependencies]
+cc = "1.2"
+
 [lints]
 workspace = true
