@@ -11,8 +11,34 @@ use moelith_kernels::{
     gemv_ggml_bytes, softmax_inplace_f32,
 };
 use moelith_kv::LayerKvCache;
-use moelith_router::{RoutedExpert, select_experts_with_cache_bias};
+use moelith_router::{
+    LookaheadRecallStats, ProbeBank, RoutedExpert, select_experts_with_cache_bias,
+};
 use moelith_vtm::{ResidencyState, VirtualTensorPager, VtmConfig, VtmEngine, VtmStats};
+
+use crate::coalesce::{ComputePlacement, coalesce_expert_assignments};
+
+/// Output and I/O coalescing telemetry from [`MoeForwardEngine::forward_batch_coalesced`].
+#[derive(Debug, Clone)]
+pub struct BatchForwardOutput {
+    /// Output logits `[vocab_size]` for each token in the input batch.
+    pub logits: Vec<Vec<f32>>,
+    /// Total naive per-token expert evaluations across all layers.
+    pub total_naive_expert_evals: usize,
+    /// Total unique coalesced expert tile evaluations across all layers.
+    pub total_unique_experts: usize,
+    /// Total unique cold (`ColdOnDisk`) experts encountered across all layers.
+    pub total_unique_cold_experts: usize,
+}
+
+impl BatchForwardOutput {
+    pub fn io_reduction_factor(&self) -> f64 {
+        if self.total_unique_experts == 0 {
+            return 1.0;
+        }
+        (self.total_naive_expert_evals as f64) / (self.total_unique_experts as f64)
+    }
+}
 
 /// Pre-allocated scratch buffers so `forward_token` performs zero hot-path scratch reallocations.
 #[derive(Debug)]
@@ -69,6 +95,8 @@ pub struct MoeForwardEngine {
     kv_caches: Vec<LayerKvCache>,
     scratch: ScratchBuffers,
     promote_hot_to_vram: bool,
+    probe_bank: Option<ProbeBank>,
+    lookahead_stats: LookaheadRecallStats,
 }
 
 impl MoeForwardEngine {
@@ -115,7 +143,18 @@ impl MoeForwardEngine {
             kv_caches,
             scratch,
             promote_hot_to_vram,
+            probe_bank: None,
+            lookahead_stats: LookaheadRecallStats::default(),
         })
+    }
+
+    /// Attaches a calibrated RFC-0003 [`ProbeBank`] for lookahead expert prefetching.
+    pub fn set_probe_bank(&mut self, bank: ProbeBank) {
+        self.probe_bank = Some(bank);
+    }
+
+    pub const fn lookahead_stats(&self) -> LookaheadRecallStats {
+        self.lookahead_stats
     }
 
     pub const fn manifest(&self) -> &MltManifest {
@@ -195,6 +234,435 @@ impl MoeForwardEngine {
         }
 
         Ok(&self.scratch.logits)
+    }
+
+    /// Executes an expert-coalesced multi-token forward pass over `tokens` (RFC-0004).
+    ///
+    /// Loads each layer's dense tile once and each activated expert tile **at most once**
+    /// across all `K = tokens.len()` tokens, while issuing RFC-0003 lookahead prefetches
+    /// when a [`ProbeBank`] is attached. Produces exact parity (`max_abs_err < 1e-5`) with
+    /// sequential [`Self::forward_token`] at `cache_bias_eps == 0.0`.
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    pub fn forward_batch_coalesced(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        cache_bias_eps: f32,
+        b_pcie: usize,
+    ) -> Result<BatchForwardOutput> {
+        if tokens.is_empty() {
+            return Err(MoelithError::InvalidArg("empty token batch".into()));
+        }
+        let k_batch = tokens.len();
+        let h = self.manifest.hidden_size as usize;
+        let vocab = self.manifest.vocab_size as usize;
+        let eps = self.manifest.rms_norm_eps;
+        let q_heads = self.manifest.head_count as usize;
+        let kv_heads = self.manifest.head_count_kv as usize;
+        let head_dim = self.manifest.head_dim as usize;
+        let q_dim = q_heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let effn = self.manifest.expert_ffn_dim as usize;
+        let n_exp = self.manifest.expert_count as usize;
+
+        for &tok in tokens {
+            if (tok as usize) >= vocab {
+                return Err(MoelithError::InvalidArg(format!(
+                    "token_id {tok} out of range for vocab_size {vocab}"
+                )));
+            }
+        }
+
+        // 1. Embed all K tokens from Global Dense tile in a single tile load.
+        let global_tid = TileId::new(TileId::GLOBAL_LAYER, TileId::DENSE_EXPERT, SliceKind::Dense);
+        let emb_spec = self.find_tensor(global_tid, "token_embd.weight")?.clone();
+        let mut hiddens = vec![vec![0.0f32; h]; k_batch];
+        {
+            let tile_bytes = self.vtm.load_to_ram(global_tid)?;
+            let slice = sub_slice(tile_bytes, &emb_spec)?;
+            for (t_idx, &tok) in tokens.iter().enumerate() {
+                dequant_ggml_row(
+                    emb_spec.ggml_type,
+                    slice,
+                    tok as usize,
+                    h,
+                    &mut hiddens[t_idx],
+                )?;
+            }
+        }
+
+        let mut total_naive_expert_evals = 0usize;
+        let mut total_unique_experts = 0usize;
+        let mut total_unique_cold_experts = 0usize;
+        let mut pending_predictions: HashMap<u16, Vec<u16>> = HashMap::new();
+
+        // 2. Layer-by-layer causal attention + expert-coalesced MoE.
+        for layer_id in 0..self.manifest.layer_count {
+            let dense_tid = TileId::new(layer_id, TileId::DENSE_EXPERT, SliceKind::Dense);
+            let attn_norm_spec = self
+                .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_norm.weight"))?
+                .clone();
+            let wq_spec = self
+                .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_q.weight"))?
+                .clone();
+            let wk_spec = self
+                .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_k.weight"))?
+                .clone();
+            let wv_spec = self
+                .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_v.weight"))?
+                .clone();
+            let wo_spec = self
+                .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_output.weight"))?
+                .clone();
+            let q_norm_spec = self
+                .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_q_norm.weight"))
+                .ok()
+                .cloned();
+            let k_norm_spec = self
+                .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_k_norm.weight"))
+                .ok()
+                .cloned();
+            let ffn_norm_spec = self
+                .find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_norm.weight"))?
+                .clone();
+            let is_moe = n_exp > 0;
+            let router_spec = if is_moe {
+                Some(
+                    self.find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_gate_inp.weight"))?
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            let dense_ffn_specs = if is_moe {
+                None
+            } else {
+                Some((
+                    self.find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_gate.weight"))?
+                        .clone(),
+                    self.find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_up.weight"))?
+                        .clone(),
+                    self.find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_down.weight"))?
+                        .clone(),
+                ))
+            };
+
+            let _ = self.vtm.load_to_ram(dense_tid)?;
+            self.vtm.pin(dense_tid)?;
+
+            let mut ffn_normed = vec![vec![0.0f32; h]; k_batch];
+            let mut token_experts: Vec<Vec<RoutedExpert>> = Vec::with_capacity(k_batch);
+
+            let expert_tiers: Vec<MemoryTier> = (0..n_exp)
+                .map(|e| {
+                    let etid = TileId::new(layer_id, e as u16, SliceKind::Base);
+                    match self.vtm.residency(etid) {
+                        ResidencyState::ResidentVram | ResidencyState::LoadingToVram => {
+                            MemoryTier::Vram
+                        }
+                        ResidencyState::ResidentRam | ResidencyState::LoadingToRam => {
+                            MemoryTier::Ram
+                        }
+                        ResidencyState::ColdOnDisk => MemoryTier::Nvme,
+                    }
+                })
+                .collect();
+
+            let dense_res = (|| -> Result<()> {
+                let tile_bytes = self.vtm.load_to_ram(dense_tid)?;
+                let attn_norm_w = bytes_to_f32_vec(sub_slice(tile_bytes, &attn_norm_spec)?)?;
+                let ffn_norm_w = bytes_to_f32_vec(sub_slice(tile_bytes, &ffn_norm_spec)?)?;
+                let qn_w = match &q_norm_spec {
+                    Some(s) => Some(bytes_to_f32_vec(sub_slice(tile_bytes, s)?)?),
+                    None => None,
+                };
+                let kn_w = match &k_norm_spec {
+                    Some(s) => Some(bytes_to_f32_vec(sub_slice(tile_bytes, s)?)?),
+                    None => None,
+                };
+
+                for t_idx in 0..k_batch {
+                    let pos = start_pos + t_idx;
+                    cpu_rms_norm_f32(&hiddens[t_idx], &attn_norm_w, eps, &mut self.scratch.normed)?;
+                    gemv_ggml_bytes(
+                        wq_spec.ggml_type,
+                        sub_slice(tile_bytes, &wq_spec)?,
+                        &self.scratch.normed,
+                        &mut self.scratch.q,
+                        q_dim,
+                        h,
+                    )?;
+                    gemv_ggml_bytes(
+                        wk_spec.ggml_type,
+                        sub_slice(tile_bytes, &wk_spec)?,
+                        &self.scratch.normed,
+                        &mut self.scratch.k,
+                        kv_dim,
+                        h,
+                    )?;
+                    gemv_ggml_bytes(
+                        wv_spec.ggml_type,
+                        sub_slice(tile_bytes, &wv_spec)?,
+                        &self.scratch.normed,
+                        &mut self.scratch.v,
+                        kv_dim,
+                        h,
+                    )?;
+                    if let Some(w) = &qn_w {
+                        apply_head_rms_norm(&mut self.scratch.q, q_heads, head_dim, w, eps)?;
+                    }
+                    if let Some(w) = &kn_w {
+                        apply_head_rms_norm(&mut self.scratch.k, kv_heads, head_dim, w, eps)?;
+                    }
+                    cpu_rope_f32(
+                        &mut self.scratch.q,
+                        q_heads,
+                        head_dim,
+                        pos as u32,
+                        self.manifest.rope_freq_base,
+                    )?;
+                    cpu_rope_f32(
+                        &mut self.scratch.k,
+                        kv_heads,
+                        head_dim,
+                        pos as u32,
+                        self.manifest.rope_freq_base,
+                    )?;
+
+                    let kv = &mut self.kv_caches[layer_id as usize];
+                    kv.write(pos, &self.scratch.k, &self.scratch.v);
+                    cpu_gqa_attention_f32(
+                        &self.scratch.q,
+                        kv.k_active(),
+                        kv.v_active(),
+                        &mut self.scratch.attn_out,
+                        q_heads,
+                        kv_heads,
+                        kv.seq_len(),
+                        head_dim,
+                    )?;
+                    gemv_ggml_bytes(
+                        wo_spec.ggml_type,
+                        sub_slice(tile_bytes, &wo_spec)?,
+                        &self.scratch.attn_out,
+                        &mut self.scratch.proj_out,
+                        h,
+                        q_dim,
+                    )?;
+                    for (dst, &src) in hiddens[t_idx].iter_mut().zip(&self.scratch.proj_out) {
+                        *dst += src;
+                    }
+
+                    cpu_rms_norm_f32(&hiddens[t_idx], &ffn_norm_w, eps, &mut ffn_normed[t_idx])?;
+
+                    if let Some((gate_spec, up_spec, down_spec)) = &dense_ffn_specs {
+                        gemv_ggml_bytes(
+                            gate_spec.ggml_type,
+                            sub_slice(tile_bytes, gate_spec)?,
+                            &ffn_normed[t_idx],
+                            &mut self.scratch.gate_buf,
+                            effn,
+                            h,
+                        )?;
+                        gemv_ggml_bytes(
+                            up_spec.ggml_type,
+                            sub_slice(tile_bytes, up_spec)?,
+                            &ffn_normed[t_idx],
+                            &mut self.scratch.up_buf,
+                            effn,
+                            h,
+                        )?;
+                        cpu_silu_mul_f32(
+                            &self.scratch.gate_buf,
+                            &self.scratch.up_buf,
+                            &mut self.scratch.swiglu_buf,
+                        )?;
+                        gemv_ggml_bytes(
+                            down_spec.ggml_type,
+                            sub_slice(tile_bytes, down_spec)?,
+                            &self.scratch.swiglu_buf,
+                            &mut self.scratch.down_buf,
+                            h,
+                            effn,
+                        )?;
+                        for (dst, &src) in hiddens[t_idx].iter_mut().zip(&self.scratch.down_buf) {
+                            *dst += src;
+                        }
+                    } else if let Some(r_spec) = &router_spec {
+                        gemv_ggml_bytes(
+                            r_spec.ggml_type,
+                            sub_slice(tile_bytes, r_spec)?,
+                            &ffn_normed[t_idx],
+                            &mut self.scratch.router_logits[..n_exp],
+                            n_exp,
+                            h,
+                        )?;
+                        softmax_inplace_f32(&mut self.scratch.router_logits[..n_exp]);
+                        let candidates: Vec<RoutedExpert> = (0..n_exp)
+                            .map(|e| RoutedExpert {
+                                expert_id: e as u16,
+                                prob: self.scratch.router_logits[e],
+                                tier: expert_tiers[e],
+                            })
+                            .collect();
+                        let top_k = (self.manifest.expert_used_count as usize).clamp(1, n_exp);
+                        token_experts.push(select_experts_with_cache_bias(
+                            &candidates,
+                            top_k,
+                            cache_bias_eps,
+                        ));
+                    }
+                }
+                Ok(())
+            })();
+
+            let _ = self.vtm.unpin(dense_tid);
+            dense_res?;
+
+            if !is_moe {
+                continue;
+            }
+
+            // RFC-0003: Lookahead probes anchored at `layer_id` issue async/batched prefetch for future layers.
+            if let Some(bank) = &self.probe_bank {
+                let top_k = (self.manifest.expert_used_count as usize).clamp(1, n_exp);
+                let mut prefetch_tids = Vec::new();
+                for probe in bank.probes_for_source(layer_id) {
+                    if probe.target_layer < self.manifest.layer_count {
+                        for h_vec in &hiddens {
+                            if let Ok(pred_exps) = probe.predict_topk_experts(h_vec, top_k) {
+                                for &e in &pred_exps {
+                                    prefetch_tids.push(TileId::new(
+                                        probe.target_layer,
+                                        e,
+                                        SliceKind::Base,
+                                    ));
+                                }
+                                pending_predictions
+                                    .entry(probe.target_layer)
+                                    .or_default()
+                                    .extend(pred_exps);
+                            }
+                        }
+                    }
+                }
+                if !prefetch_tids.is_empty() {
+                    let _ = self.vtm.prefetch_batch_to_ram(&prefetch_tids);
+                }
+            }
+
+            // RFC-0004: Coalesce K tokens -> unique experts so each expert slab is fetched at most once.
+            let plan = coalesce_expert_assignments(layer_id, &token_experts, b_pcie, |tid| {
+                self.vtm.residency(tid)
+            });
+            total_naive_expert_evals += plan.naive_expert_evals;
+            total_unique_experts += plan.unique_experts;
+            total_unique_cold_experts += plan.unique_cold_experts;
+
+            if let Some(preds) = pending_predictions.remove(&layer_id) {
+                let actual: Vec<u16> = plan.batches.iter().map(|b| b.expert_id).collect();
+                self.lookahead_stats.observe(&preds, &actual);
+            }
+
+            let unique_tids: Vec<TileId> = plan.batches.iter().map(|b| b.tile_id).collect();
+            let _ = self.vtm.prefetch_batch_to_ram(&unique_tids)?;
+
+            let mut moe_accs = vec![vec![0.0f32; h]; k_batch];
+            for batch in &plan.batches {
+                let etid = batch.tile_id;
+                let gate_spec = self.find_expert_tensor(etid, "ffn_gate")?.clone();
+                let up_spec = self.find_expert_tensor(etid, "ffn_up")?.clone();
+                let down_spec = self.find_expert_tensor(etid, "ffn_down")?.clone();
+
+                // Compute-where-it-lives: only promote across PCIe when `batch_k >= b_pcie`.
+                if self.promote_hot_to_vram
+                    && matches!(
+                        batch.placement,
+                        ComputePlacement::PromoteToCuda | ComputePlacement::FetchRamThenPromoteCuda
+                    )
+                {
+                    let _ = self.vtm.promote_to_vram(etid);
+                }
+
+                let tile_bytes = self.vtm.load_to_ram(etid)?;
+                let gate_bytes = sub_slice(tile_bytes, &gate_spec)?;
+                let up_bytes = sub_slice(tile_bytes, &up_spec)?;
+                let down_bytes = sub_slice(tile_bytes, &down_spec)?;
+
+                for assign in &batch.assignments {
+                    let t_idx = assign.token_idx;
+                    gemv_ggml_bytes(
+                        gate_spec.ggml_type,
+                        gate_bytes,
+                        &ffn_normed[t_idx],
+                        &mut self.scratch.gate_buf,
+                        effn,
+                        h,
+                    )?;
+                    gemv_ggml_bytes(
+                        up_spec.ggml_type,
+                        up_bytes,
+                        &ffn_normed[t_idx],
+                        &mut self.scratch.up_buf,
+                        effn,
+                        h,
+                    )?;
+                    cpu_silu_mul_f32(
+                        &self.scratch.gate_buf,
+                        &self.scratch.up_buf,
+                        &mut self.scratch.swiglu_buf,
+                    )?;
+                    gemv_ggml_bytes(
+                        down_spec.ggml_type,
+                        down_bytes,
+                        &self.scratch.swiglu_buf,
+                        &mut self.scratch.down_buf,
+                        h,
+                        effn,
+                    )?;
+                    for (acc, &val) in moe_accs[t_idx].iter_mut().zip(&self.scratch.down_buf) {
+                        *acc += assign.norm_weight * val;
+                    }
+                }
+            }
+
+            for t_idx in 0..k_batch {
+                for (dst, &src) in hiddens[t_idx].iter_mut().zip(&moe_accs[t_idx]) {
+                    *dst += src;
+                }
+            }
+        }
+
+        // 3. Final RMSNorm + LM Head for all K tokens from Global Dense tile.
+        let out_norm_spec = self.find_tensor(global_tid, "output_norm.weight")?.clone();
+        let lm_head_spec = self
+            .find_tensor(global_tid, "output.weight")
+            .or_else(|_| self.find_tensor(global_tid, "token_embd.weight"))?
+            .clone();
+        let mut all_logits = vec![vec![0.0f32; vocab]; k_batch];
+        {
+            let tile_bytes = self.vtm.load_to_ram(global_tid)?;
+            let norm_w = bytes_to_f32_vec(sub_slice(tile_bytes, &out_norm_spec)?)?;
+            let lm_w = sub_slice(tile_bytes, &lm_head_spec)?;
+            for t_idx in 0..k_batch {
+                cpu_rms_norm_f32(&hiddens[t_idx], &norm_w, eps, &mut self.scratch.normed)?;
+                gemv_ggml_bytes(
+                    lm_head_spec.ggml_type,
+                    lm_w,
+                    &self.scratch.normed,
+                    &mut all_logits[t_idx],
+                    vocab,
+                    h,
+                )?;
+            }
+        }
+
+        Ok(BatchForwardOutput {
+            logits: all_logits,
+            total_naive_expert_evals,
+            total_unique_experts,
+            total_unique_cold_experts,
+        })
     }
 
     #[allow(clippy::too_many_lines, clippy::similar_names)]

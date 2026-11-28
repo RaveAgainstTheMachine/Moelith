@@ -1,5 +1,11 @@
-//! Multi-layer lookahead routing probes and opt-in ε-cache-biased soft gating.
+//! Multi-layer lookahead routing probes and opt-in ε-cache-biased soft gating (RFC-0003).
 
+pub mod lookahead;
+
+pub use lookahead::{
+    CalibrationConfig, CalibrationSample, LookaheadRecallStats, MLT_PROBES_MAGIC,
+    MLT_PROBES_VERSION, ProbeBank, Rank16Probe, train_rank_r_probe,
+};
 use moelith_core::MemoryTier;
 
 /// Candidate expert with router probability and current physical tier.

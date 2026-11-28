@@ -1,9 +1,15 @@
 //! Expert-coalesced speculative tree verification, adaptive speculation depth controller,
-//! and Phase 1 single-token `MoE` forward engine.
+//! and Phase 1/2 `MoE` forward engine (RFC-0003 & RFC-0004).
 
+pub mod coalesce;
 pub mod forward;
 
-pub use forward::{MoeForwardEngine, argmax_token};
+pub use coalesce::{
+    CoalescedExpertBatch, CoalescedLayerPlan, ComputePlacement, SpecVerifyOutcome,
+    TokenExpertAssignment, choose_compute_placement, coalesce_expert_assignments,
+    verify_greedy_draft_sequence,
+};
+pub use forward::{BatchForwardOutput, MoeForwardEngine, argmax_token};
 
 /// Dynamically bounds speculative draft depth `K` so cold-expert fetches never explode `PCIe`/`NVMe`.
 #[derive(Debug, Clone, Copy)]

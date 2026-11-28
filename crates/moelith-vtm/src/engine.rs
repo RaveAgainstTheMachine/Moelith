@@ -201,23 +201,25 @@ impl VtmEngine {
 
     /// Selects the lowest-frequency unpinned victim in `tier` using W-TinyLFU + pin guard.
     fn pick_victim(&self, tier: MemoryTier) -> Option<TileId> {
-        let wanted = match tier {
-            MemoryTier::Vram => ResidencyState::ResidentVram,
-            MemoryTier::Ram => ResidencyState::ResidentRam,
-            MemoryTier::Nvme | MemoryTier::Mesh => return None,
-        };
-        let slot_map = match tier {
-            MemoryTier::Vram => &self.vram_slots,
-            MemoryTier::Ram => &self.ram_slots,
-            MemoryTier::Nvme | MemoryTier::Mesh => return None,
-        };
-        slot_map
-            .keys()
-            .copied()
-            .filter(|id| {
-                self.page_table.state(*id) == wanted && self.page_table.pin_count(*id) == 0
-            })
-            .min_by_key(|id| (self.sketch.estimate(*id), self.page_table.hits(*id)))
+        match tier {
+            MemoryTier::Vram => self
+                .vram_slots
+                .keys()
+                .copied()
+                .filter(|id| {
+                    self.page_table.state(*id) == ResidencyState::ResidentVram
+                        && self.page_table.pin_count(*id) == 0
+                })
+                .min_by_key(|id| (self.sketch.estimate(*id), self.page_table.hits(*id))),
+            // Any unpinned RAM slab (including staging copies of VRAM-resident tiles) can be reclaimed.
+            MemoryTier::Ram => self
+                .ram_slots
+                .keys()
+                .copied()
+                .filter(|id| self.page_table.pin_count(*id) == 0)
+                .min_by_key(|id| (self.sketch.estimate(*id), self.page_table.hits(*id))),
+            MemoryTier::Nvme | MemoryTier::Mesh => None,
+        }
     }
 
     fn acquire_ram_slot(&mut self, requested_bytes: usize) -> Result<usize> {
@@ -237,7 +239,10 @@ impl VtmEngine {
                 tier: MemoryTier::Ram,
                 requested: requested_bytes,
             })?;
-        self.page_table.mark_cold(victim);
+        // Only mark ColdOnDisk if victim is not still resident in Tier-0 VRAM.
+        if !self.vram_slots.contains_key(&victim) {
+            self.page_table.mark_cold(victim);
+        }
         self.stats.ram_evictions += 1;
         Ok(slot)
     }
