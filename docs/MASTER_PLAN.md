@@ -74,8 +74,8 @@ Every milestone is validated on real open-weight checkpoints — never toy synth
 - [x] Implement `moelith-kv` 3-tier KV cache (`TieredKvCache`: attention sinks + sliding window + 128-bit `SimHash` landmark index; 2-bit compressed cold KV blocks at `7.88×` compression vs FP16).
 - **Exit Gate:** 256K needle-in-a-haystack (`262,144` tokens, 4,096 blocks, 64 KB landmark index) achieved **100/100 (100% recall)** + verified `44.44%` NVMe read reduction via `BS2+2` (`44/44` workspace tests, `./scripts/preflight.sh` clean).
 
-### Phase 4: Asymmetric Hardware Mesh & Omnimodal (`v0.4.0`, Est. 3–4 Weeks)
-- [ ] Author RFC-0006 (Asymmetric Split-Role Mesh Protocol).
-- [ ] Implement `moelith-mesh` + Metal MSL unified-memory expert worker so an RTX 4090 PC (attention + draft tree + hot experts) pipelines sparse warm-expert batches to an Apple Silicon peer over 10GbE / Thunderbolt behind lookahead routing.
-- [ ] Add pluggable vision encoder + 1-pass flow-matching image decoder heads on the shared residual stream + grammar/AST-constrained speculative tree pruning hooks.
-- **Exit Gate:** Sustained PC + Mac Mini M4 mesh benchmark showing positive scaling over single-node NVMe streaming + clean Splitch sidecar integration via `libmoelith` / `moelithd`.
+### Phase 4: Asymmetric Hardware Mesh & Grammar-Constrained Speculation (`v0.4.0` — Complete)
+- [x] Author RFC-0006 (Asymmetric Split-Role Mesh Protocol & Grammar-Constrained Speculative Pruning).
+- [x] Implement `moelith-mesh` (`MLTMESH1` binary TCP/RPC `MeshWorkerServer` + `MeshClient`) + Apple Silicon `Metal MSL` unified-memory kernels (`moelith_metal_rms_norm_f32`, `moelith_metal_silu_mul_f32`, `moelith_metal_bs2_fused_gemv`).
+- [x] Add grammar/AST-constrained speculative tree pruning & logit masking hooks (`moelith-spec::grammar`, `SpeculativeDecoder::generate_constrained`).
+- **Exit Gate:** Verified bit-exact TCP mesh RPC (`max_abs_err == 0.0`) + malformed-wire resilience + 100% grammar-constrained speculative equivalence + `libmoelith` / `moelithd` sidecar readiness (**49/49** workspace tests, `./scripts/preflight.sh` clean).

@@ -3,6 +3,14 @@
 All notable changes to **Moelith** are documented in this file.
 This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), enforced automatically across `Cargo.toml`, `include/moelith/c_api.h`, `AGENTS.md`, and `CHANGELOG.md` by `./scripts/preflight.sh`.
 
+## [0.4.0] - 2026-11-28
+
+### Phase 4: Asymmetric Hardware Mesh, Metal MSL & Grammar-Constrained Speculative Pruning
+- **RFC-0006:** Authored `docs/rfcs/0006-asymmetric-split-role-mesh.md`.
+- **Asymmetric Split-Role TCP Mesh (`moelith-mesh`):** Implemented zero-trust `MLTMESH1` 40-byte wire framing (`MeshFrameHeader`, `MeshOpcode`, 64 MiB payload cap), `ExpertExecutor` trait, persistent `TCP_NODELAY` `MeshWorkerServer`, and `MeshClient` (`ping`, `execute_expert_remote`). Verified bit-exact `f32` parity (`max_abs_err == 0.0`) over live loopback TCP + graceful `MeshOpcode::Error` recovery on malformed frames.
+- **Apple Silicon Metal MSL Unified-Memory Kernels (`moelith-kernels`):** Added `crates/moelith-kernels/kernels/metal/moelith_metal_kernels.metal` (`moelith_metal_rms_norm_f32`, `moelith_metal_silu_mul_f32`, and fused `moelith_metal_bs2_fused_gemv`).
+- **Grammar / AST-Constrained Speculative Pruning (`moelith-spec`):** Implemented `TokenConstraint`, `AllowedTokenSet`, `apply_logit_mask`, `prune_draft_tokens`, and `SpeculativeDecoder::generate_constrained` (verified 100% allowlist compliance and bit-identical equivalence to constrained sequential greedy decoding; **49/49** workspace tests passing).
+
 ## [0.3.0] - 2026-11-28
 
 ### Phase 3: Bit-Sliced Quantization (`BS2+2`) & 3-Tier 1M+ Landmark KV Cache

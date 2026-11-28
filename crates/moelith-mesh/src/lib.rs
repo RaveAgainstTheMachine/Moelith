@@ -1,6 +1,12 @@
-//! Asymmetric split-role mesh protocol (Phase 4: discrete GPU coordinator + Apple Silicon peer).
+//! Asymmetric split-role mesh protocol (RFC-0006: discrete GPU coordinator + Apple Silicon peer).
+
+pub mod rpc;
 
 use moelith_core::TileId;
+pub use rpc::{
+    ExpertExecutor, MAX_MESH_PAYLOAD_BYTES, MESH_FRAME_HEADER_SIZE, MESH_WIRE_MAGIC, MeshClient,
+    MeshFrameHeader, MeshOpcode, MeshWorkerServer,
+};
 
 /// Role assigned to a node inside an asymmetric Moelith cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
