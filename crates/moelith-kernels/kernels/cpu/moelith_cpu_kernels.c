@@ -653,3 +653,85 @@ int32_t moelith_cpu_dequant_q4_k_gemm(
     }
     return 0;
 }
+
+/* RFC-0005 BS2_BASE-only GEMV (10 bytes per 32 elements: fp16 scale + 8B packed 2-bit MSB codes). */
+int32_t moelith_cpu_bs2_base_gemv(
+    const uint8_t *base_blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    if (!base_blocks || !x || !out || rows == 0 || cols == 0 || (cols % 32u) != 0) {
+        return 1;
+    }
+    size_t bpr = cols / 32u;
+    size_t row_stride = bpr * 10u;
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t *row_ptr = base_blocks + r * row_stride;
+        double acc = 0.0;
+        for (size_t b = 0; b < bpr; ++b) {
+            const uint8_t *blk = row_ptr + b * 10u;
+            uint16_t s_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+            double scale = (double)fp16_to_f32(s_bits);
+            const uint8_t *bq = blk + 2u;
+            const float *xb = x + b * 32u;
+            double bdot = 0.0;
+            for (size_t j = 0; j < 8u; ++j) {
+                uint8_t byte = bq[j];
+                for (size_t sub = 0; sub < 4u; ++sub) {
+                    int c_base = (int)((byte >> (2u * sub)) & 3u);
+                    double w = 4.0 * (double)c_base - 6.0;
+                    bdot += w * (double)xb[j * 4u + sub];
+                }
+            }
+            acc += scale * bdot;
+        }
+        out[r] = (float)acc;
+    }
+    return 0;
+}
+
+/* RFC-0005 Fused BS2+2 GEMV: exact 4-bit reconstruction from BS2_BASE (10B) + BS2_DELTA (8B). */
+int32_t moelith_cpu_bs2_fused_gemv(
+    const uint8_t *base_blocks,
+    const uint8_t *delta_blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    if (!base_blocks || !delta_blocks || !x || !out || rows == 0 || cols == 0 || (cols % 32u) != 0) {
+        return 1;
+    }
+    size_t bpr = cols / 32u;
+    size_t base_stride = bpr * 10u;
+    size_t delta_stride = bpr * 8u;
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t *base_row = base_blocks + r * base_stride;
+        const uint8_t *delta_row = delta_blocks + r * delta_stride;
+        double acc = 0.0;
+        for (size_t b = 0; b < bpr; ++b) {
+            const uint8_t *bblk = base_row + b * 10u;
+            const uint8_t *dblk = delta_row + b * 8u;
+            uint16_t s_bits = (uint16_t)bblk[0] | ((uint16_t)bblk[1] << 8);
+            double scale = (double)fp16_to_f32(s_bits);
+            const uint8_t *bq = bblk + 2u;
+            const float *xb = x + b * 32u;
+            double bdot = 0.0;
+            for (size_t j = 0; j < 8u; ++j) {
+                uint8_t bb = bq[j];
+                uint8_t db = dblk[j];
+                for (size_t sub = 0; sub < 4u; ++sub) {
+                    int c_base = (int)((bb >> (2u * sub)) & 3u);
+                    int c_delta = (int)((db >> (2u * sub)) & 3u);
+                    double w = (double)(c_base * 4 + c_delta) - 7.5;
+                    bdot += w * (double)xb[j * 4u + sub];
+                }
+            }
+            acc += scale * bdot;
+        }
+        out[r] = (float)acc;
+    }
+    return 0;
+}

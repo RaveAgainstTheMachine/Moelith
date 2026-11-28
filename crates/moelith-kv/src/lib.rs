@@ -1,4 +1,8 @@
-//! Hybrid linear-attention state & 3-tier PQ-indexed landmark KV cache (Phase 3).
+//! Hybrid linear-attention state & 3-tier PQ/SimHash landmark KV cache (RFC-0005).
+
+pub mod tiered;
+
+pub use tiered::{CompressedKvBlock, TieredKvCache, simhash_128};
 
 /// Configuration for the 3-tier 1M+ token KV hierarchy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

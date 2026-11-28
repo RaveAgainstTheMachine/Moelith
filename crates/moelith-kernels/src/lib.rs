@@ -124,6 +124,21 @@ unsafe extern "C" {
         cols: usize,
         batch_k: usize,
     ) -> i32;
+    fn moelith_cpu_bs2_base_gemv(
+        base_blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
+    fn moelith_cpu_bs2_fused_gemv(
+        base_blocks: *const u8,
+        delta_blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
 }
 
 #[cfg(moelith_has_cuda)]
@@ -155,6 +170,14 @@ unsafe extern "C" {
         rows: usize,
         cols: usize,
         batch_k: usize,
+    ) -> i32;
+    fn moelith_cuda_bs2_fused_gemv_host(
+        base_blocks: *const u8,
+        delta_blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
     ) -> i32;
 }
 
@@ -1072,6 +1095,217 @@ pub fn gemm_ggml_bytes(
             }
             Ok(())
         }
+    }
+}
+
+/// Converts `f32` to IEEE-754 binary16 bits (round-to-nearest-even for normal values).
+pub fn f32_to_fp16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF).cast_signed() - 127 + 15;
+    let mant = bits & 0x007F_FFFF;
+    if exp <= 0 {
+        sign
+    } else if exp >= 31 {
+        sign | 0x7C00
+    } else {
+        sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+    }
+}
+
+/// Quantizes row-major FP32 weights `[rows, cols]` into an RFC-0005 `(BS2_BASE, BS2_DELTA)` pair.
+///
+/// `BS2_BASE` is 10 bytes per 32 elements (2-bit MSB plane + `fp16` scale);
+/// `BS2_DELTA` is 8 bytes per 32 elements (2-bit LSB refinement plane).
+pub fn quantize_f32_to_bs2_pair(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(32) || weights.len() != rows * cols {
+        return Err(MoelithError::InvalidArg(
+            "BS2+2 quantizer requires cols multiple of 32 and exact weights length".into(),
+        ));
+    }
+    let bpr = cols / 32;
+    let mut base_out = vec![0u8; rows * bpr * 10];
+    let mut delta_out = vec![0u8; rows * bpr * 8];
+
+    for r in 0..rows {
+        for b in 0..bpr {
+            let src = &weights[r * cols + b * 32..r * cols + (b + 1) * 32];
+            let max_abs = src.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let scale = if max_abs == 0.0 { 0.0 } else { max_abs / 7.5 };
+            let scale_bits = f32_to_fp16_bits(scale);
+            let eff_scale = fp16_bits_to_f32(scale_bits);
+            let inv_scale = if eff_scale == 0.0 {
+                0.0
+            } else {
+                1.0 / eff_scale
+            };
+
+            let boff = (r * bpr + b) * 10;
+            let doff = (r * bpr + b) * 8;
+            base_out[boff..boff + 2].copy_from_slice(&scale_bits.to_le_bytes());
+
+            for j in 0..8 {
+                let mut b_byte = 0u8;
+                let mut d_byte = 0u8;
+                for sub in 0..4 {
+                    let v = src[j * 4 + sub];
+                    let q4 = if eff_scale == 0.0 {
+                        7u8
+                    } else {
+                        ((v * inv_scale + 7.5).round().clamp(0.0, 15.0)) as u8
+                    };
+                    let c_base = (q4 >> 2) & 3;
+                    let c_delta = q4 & 3;
+                    b_byte |= c_base << (2 * sub);
+                    d_byte |= c_delta << (2 * sub);
+                }
+                base_out[boff + 2 + j] = b_byte;
+                delta_out[doff + j] = d_byte;
+            }
+        }
+    }
+
+    Ok((base_out, delta_out))
+}
+
+/// Computes Shannon entropy (nats) of a probability slice and returns `true` if `BS2_DELTA`
+/// should be fetched from `NVMe` (RFC-0005 §2.1).
+pub fn should_fetch_bs2_delta(probs: &[f32], entropy_threshold: f64) -> bool {
+    let mut h = 0.0f64;
+    for &p in probs {
+        let pf = f64::from(p);
+        if pf > 1e-12 {
+            h -= pf * pf.ln();
+        }
+    }
+    h > entropy_threshold
+}
+
+/// Safe wrapper over C11 CPU `BS2_BASE`-only 2-bit GEMV kernel (skips `BS2_DELTA` fetch).
+pub fn cpu_bs2_base_gemv(
+    base_blocks: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(32) {
+        return Err(MoelithError::InvalidArg(
+            "BS2 cols must be multiple of 32".into(),
+        ));
+    }
+    if base_blocks.len() < rows * (cols / 32) * 10 || x.len() != cols || out.len() != rows {
+        return Err(MoelithError::InvalidArg("BS2_BASE buffer mismatch".into()));
+    }
+    // SAFETY: Bounds verified above.
+    let rc = unsafe {
+        moelith_cpu_bs2_base_gemv(
+            base_blocks.as_ptr(),
+            x.as_ptr(),
+            out.as_mut_ptr(),
+            rows,
+            cols,
+        )
+    };
+    if rc != 0 {
+        return Err(MoelithError::InvalidArg(format!("cpu_bs2_base rc={rc}")));
+    }
+    Ok(())
+}
+
+/// Safe wrapper over C11 CPU fused `BS2+2` (exact 4-bit `BASE + DELTA`) GEMV kernel.
+pub fn cpu_bs2_fused_gemv(
+    base_blocks: &[u8],
+    delta_blocks: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(32) {
+        return Err(MoelithError::InvalidArg(
+            "BS2 cols must be multiple of 32".into(),
+        ));
+    }
+    if base_blocks.len() < rows * (cols / 32) * 10
+        || delta_blocks.len() < rows * (cols / 32) * 8
+        || x.len() != cols
+        || out.len() != rows
+    {
+        return Err(MoelithError::InvalidArg(
+            "BS2+2 fused buffer mismatch".into(),
+        ));
+    }
+    // SAFETY: Bounds verified above.
+    let rc = unsafe {
+        moelith_cpu_bs2_fused_gemv(
+            base_blocks.as_ptr(),
+            delta_blocks.as_ptr(),
+            x.as_ptr(),
+            out.as_mut_ptr(),
+            rows,
+            cols,
+        )
+    };
+    if rc != 0 {
+        return Err(MoelithError::InvalidArg(format!("cpu_bs2_fused rc={rc}")));
+    }
+    Ok(())
+}
+
+/// Safe wrapper over native SM89 CUDA fused `BS2+2` (`BASE + DELTA`) GEMV kernel.
+pub fn cuda_bs2_fused_gemv(
+    base_blocks: &[u8],
+    delta_blocks: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    #[cfg(moelith_has_cuda)]
+    {
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(32) {
+            return Err(MoelithError::InvalidArg(
+                "BS2 cols must be multiple of 32".into(),
+            ));
+        }
+        if base_blocks.len() < rows * (cols / 32) * 10
+            || delta_blocks.len() < rows * (cols / 32) * 8
+            || x.len() != cols
+            || out.len() != rows
+        {
+            return Err(MoelithError::InvalidArg(
+                "BS2+2 CUDA buffer mismatch".into(),
+            ));
+        }
+        // SAFETY: Bounds verified above.
+        let rc = unsafe {
+            moelith_cuda_bs2_fused_gemv_host(
+                base_blocks.as_ptr(),
+                delta_blocks.as_ptr(),
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                rows,
+                cols,
+            )
+        };
+        if rc != 0 {
+            return Err(MoelithError::Io(std::io::Error::other(format!(
+                "cuda_bs2_fused failed rc={rc}"
+            ))));
+        }
+        Ok(())
+    }
+    #[cfg(not(moelith_has_cuda))]
+    {
+        let _ = (base_blocks, delta_blocks, x, out, rows, cols);
+        Err(MoelithError::Unsupported(
+            "CUDA kernels not compiled".into(),
+        ))
     }
 }
 

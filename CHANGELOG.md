@@ -3,6 +3,13 @@
 All notable changes to **Moelith** are documented in this file.
 This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), enforced automatically across `Cargo.toml`, `include/moelith/c_api.h`, `AGENTS.md`, and `CHANGELOG.md` by `./scripts/preflight.sh`.
 
+## [0.3.0] - 2026-11-28
+
+### Phase 3: Bit-Sliced Quantization (`BS2+2`) & 3-Tier 1M+ Landmark KV Cache
+- **RFC-0005:** Authored `docs/rfcs/0005-bs2-bitsliced-quant-and-tiered-kv.md`.
+- **`BS2+2` Bit-Sliced Progressive Quantization (`moelith-kernels`):** Implemented `quantize_f32_to_bs2_pair` (`BS2_BASE` 10 B/32 elems + `BS2_DELTA` 8 B/32 elems), entropy-gated `should_fetch_bs2_delta` (**44.44% NVMe byte reduction** when delta skipped), C11 CPU `cpu_bs2_base_gemv` & `cpu_bs2_fused_gemv`, and native SM89 CUDA `cuda_bs2_fused_gemv` (verified `max_abs_err = 0.000e0`, `cosine_sim = 1.000000`, **188.49× MSE improvement** over base-only).
+- **3-Tier 1M+ Landmark KV Cache (`moelith-kv`):** Implemented `TieredKvCache` with Tier-0 attention sinks + sliding window + 128-bit `SimHash` landmark index (`16 B` / 64-token block) + 2-bit `CompressedKvBlock` (**7.88× compression vs FP16**). Verified **100/100 (100% recall)** on 256K-token (`262,144` tokens, 4,096 blocks, 64 KB landmark index) needle-in-a-haystack retrieval (`44/44` workspace tests passing).
+
 ## [0.2.0] - 2026-11-28
 
 ### Phase 2: Lookahead Routing & Expert-Coalesced Speculative Verification

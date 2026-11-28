@@ -174,6 +174,46 @@ __global__ void dequant_q4_k_gemm_kernel(
     out[k * rows + r] = (float)acc;
 }
 
+__global__ void bs2_fused_gemv_kernel(
+    const uint8_t *base_blocks,
+    const uint8_t *delta_blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) {
+        return;
+    }
+    size_t bpr = cols / 32u;
+    const uint8_t *base_row = base_blocks + r * (bpr * 10u);
+    const uint8_t *delta_row = delta_blocks + r * (bpr * 8u);
+    double acc = 0.0;
+    for (size_t b = 0; b < bpr; ++b) {
+        const uint8_t *bblk = base_row + b * 10u;
+        const uint8_t *dblk = delta_row + b * 8u;
+        __half sh;
+        memcpy(&sh, bblk, sizeof(__half));
+        double scale = (double)__half2float(sh);
+        const uint8_t *bq = bblk + 2u;
+        const float *xb = x + b * 32u;
+        double bdot = 0.0;
+        for (size_t j = 0; j < 8u; ++j) {
+            uint8_t bb = bq[j];
+            uint8_t db = dblk[j];
+            for (size_t sub = 0; sub < 4u; ++sub) {
+                int c_base = (int)((bb >> (2u * sub)) & 3u);
+                int c_delta = (int)((db >> (2u * sub)) & 3u);
+                double w = (double)(c_base * 4 + c_delta) - 7.5;
+                bdot += w * (double)xb[j * 4u + sub];
+            }
+        }
+        acc += scale * bdot;
+    }
+    out[r] = (float)acc;
+}
+
 extern "C" {
 
 int32_t moelith_cuda_rms_norm_f32_host(
@@ -303,6 +343,47 @@ int32_t moelith_cuda_dequant_q4_k_gemm_host(
     if (err == cudaSuccess) err = cudaMemcpy(out, d_o, out_bytes, cudaMemcpyDeviceToHost);
 
     cudaFree(d_b);
+    cudaFree(d_x);
+    cudaFree(d_o);
+    return (err == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_bs2_fused_gemv_host(
+    const uint8_t *base_blocks,
+    const uint8_t *delta_blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    if (!base_blocks || !delta_blocks || !x || !out || rows == 0 || cols == 0 || (cols % 32u) != 0) {
+        return 1;
+    }
+    size_t bpr = cols / 32u;
+    size_t base_bytes = rows * bpr * 10u;
+    size_t delta_bytes = rows * bpr * 8u;
+    size_t x_bytes = cols * sizeof(float);
+    size_t out_bytes = rows * sizeof(float);
+    uint8_t *d_base = nullptr, *d_delta = nullptr;
+    float *d_x = nullptr, *d_o = nullptr;
+    if (cudaMalloc(&d_base, base_bytes) != cudaSuccess) return 2;
+    if (cudaMalloc(&d_delta, delta_bytes) != cudaSuccess) { cudaFree(d_base); return 2; }
+    if (cudaMalloc(&d_x, x_bytes) != cudaSuccess) { cudaFree(d_base); cudaFree(d_delta); return 2; }
+    if (cudaMalloc(&d_o, out_bytes) != cudaSuccess) { cudaFree(d_base); cudaFree(d_delta); cudaFree(d_x); return 2; }
+
+    cudaError_t err = cudaMemcpy(d_base, base_blocks, base_bytes, cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) err = cudaMemcpy(d_delta, delta_blocks, delta_bytes, cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) err = cudaMemcpy(d_x, x, x_bytes, cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) {
+        unsigned int threads = 128;
+        unsigned int grid = (unsigned int)((rows + threads - 1) / threads);
+        bs2_fused_gemv_kernel<<<grid, threads>>>(d_base, d_delta, d_x, d_o, rows, cols);
+        err = cudaDeviceSynchronize();
+    }
+    if (err == cudaSuccess) err = cudaMemcpy(out, d_o, out_bytes, cudaMemcpyDeviceToHost);
+
+    cudaFree(d_base);
+    cudaFree(d_delta);
     cudaFree(d_x);
     cudaFree(d_o);
     return (err == cudaSuccess) ? 0 : 3;
