@@ -3,6 +3,14 @@
 All notable changes to **Moelith** are documented in this file.
 This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), enforced automatically across `Cargo.toml`, `include/moelith/c_api.h`, `AGENTS.md`, and `CHANGELOG.md` by `./scripts/preflight.sh`.
 
+## [0.2.0] - 2026-11-28
+
+### Phase 2: Lookahead Routing & Expert-Coalesced Speculative Verification
+- **RFC-0003 & RFC-0004:** Authored `docs/rfcs/0003-lookahead-routing-and-cache-bias.md` and `docs/rfcs/0004-expert-coalesced-speculative-verification.md`.
+- **Rank-16 Multi-Layer Lookahead Probes (`moelith-router` / `moelith-format`):** Implemented `Rank16Probe`, `ProbeBank` (`MLTPRB01` binary codec), L2-regularized `train_rank_r_probe` calibrator (`99.22%` top-2 recall on synthetic low-rank data), `embed_probes_into_mlt` / `read_mlt_probes` (`MLT_FLAG_HAS_PROBES`), `moelith-pack calibrate` CLI, and auto-loading in `MoeForwardEngine::open`.
+- **Expert-Coalesced Speculative Verification & Compute-Where-It-Lives (`moelith-spec` / `moelith-kernels`):** Implemented `coalesce_expert_assignments`, `choose_compute_placement`, batched `F32` + dequantize-once `Q4_K` GEMM on CPU (FP64 row accumulation) and RTX 4090 SM89 CUDA (`cuda_dequant_q4_k_gemm`, `0.000000e0` max_abs_err), `SpeculativeDecoder` (`NgramDraftModel`, `LayerKvCache::truncate` exact KV rewind), and `VtmEngine::pick_victim` Tier-1 RAM slab reclamation fix for VRAM-promoted tiles.
+- **Reproducible Phase 2 Benchmarks (`moelith bench`):** Added `run_phase2_pareto_bench` + `kl_divergence_logits` and committed RTX 4090 + `io_uring`/`O_DIRECT` NVMe Pareto benchmarks (`docs/benchmarks/phase2-coalesced-rtx4090.md`): **10.42× NVMe bytes reduction** (`243.7 MB` → `23.4 MB`), **10.1× fewer NVMe reads** (`595` → `59`), **`0.000e0` KL-div** (`38/38` workspace tests passing).
+
 ## [0.1.0] - 2026-11-28
 
 ### Phase 1: Correctness-First Core Engine

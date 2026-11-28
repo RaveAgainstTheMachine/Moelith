@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use moelith_core::{TILE_ALIGNMENT, VERSION};
 use moelith_format::verify_mlt_file;
-use moelith_spec::{MoeForwardEngine, argmax_token};
+use moelith_spec::{BenchPoint, MoeForwardEngine, argmax_token, run_phase2_pareto_bench};
 use moelith_vtm::{TierBudgets, VtmConfig};
 
 #[allow(clippy::too_many_lines)]
@@ -121,6 +121,74 @@ fn main() -> ExitCode {
             }
             println!("GENERATED_TOKENS={generated:?}");
             ExitCode::SUCCESS
+        }
+        Some("bench") => {
+            let Some(path) = args.get(1) else {
+                eprintln!(
+                    "usage: moelith bench <path.mlt> [--tokens N] [--batch-k K] [--ram-mb M] [--vram-mb V]"
+                );
+                return ExitCode::FAILURE;
+            };
+            let mut n_tokens = 32usize;
+            let mut batch_k = 8usize;
+            let mut ram_mb = 64usize;
+            let mut vram_mb = 32usize;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--tokens" => {
+                        i += 1;
+                        if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                            n_tokens = v;
+                        }
+                    }
+                    "--batch-k" => {
+                        i += 1;
+                        if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                            batch_k = v;
+                        }
+                    }
+                    "--ram-mb" => {
+                        i += 1;
+                        if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                            ram_mb = v;
+                        }
+                    }
+                    "--vram-mb" => {
+                        i += 1;
+                        if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                            vram_mb = v;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let cfg = VtmConfig {
+                budgets: TierBudgets {
+                    vram_bytes: vram_mb * 1024 * 1024,
+                    ram_bytes: ram_mb * 1024 * 1024,
+                },
+                slot_bytes: None,
+                verify_checksums: false,
+                enable_cuda: vram_mb > 0,
+                try_mlock: false,
+            };
+            let tokens: Vec<u32> = (0..n_tokens).map(|t| (t % 32) as u32).collect();
+            let eps_sweep = [0.0f32, 0.01, 0.05, 0.10];
+            match run_phase2_pareto_bench(path, cfg, &tokens, batch_k, &eps_sweep, 4) {
+                Ok(points) => {
+                    println!("{}", BenchPoint::CSV_HEADER);
+                    for p in &points {
+                        println!("{}", p.to_csv_row());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("ERROR benchmarking {path}: {err}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Some(other) => {
             eprintln!("unknown subcommand: {other}");

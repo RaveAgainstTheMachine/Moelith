@@ -1,6 +1,6 @@
 # AGENTS.md — Moelith Engineering & Autonomous Agent Governance
 
-This repository contains **Moelith** (`v0.1.0`), an open-source, Apache-2.0 frontier Mixture-of-Experts (MoE) inference engine written in **Rust (2024 edition)** with isolated native **CUDA C++/PTX**, **Metal MSL**, and **C AVX-512 / AMX / NEON** micro-kernels.
+This repository contains **Moelith** (`v0.2.0`), an open-source, Apache-2.0 frontier Mixture-of-Experts (MoE) inference engine written in **Rust (2024 edition)** with isolated native **CUDA C++/PTX**, **Metal MSL**, and **C AVX-512 / AMX / NEON** micro-kernels.
 
 This codebase is designed for **both human systems engineers and autonomous AI agents** (including future self-hosted development via Splitch + Moelith). Every rule below is strict and non-negotiable.
 
