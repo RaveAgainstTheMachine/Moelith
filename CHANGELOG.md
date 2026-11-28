@@ -3,6 +3,13 @@
 All notable changes to **Moelith** are documented in this file.
 This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), enforced automatically across `Cargo.toml`, `include/moelith/c_api.h`, `AGENTS.md`, and `CHANGELOG.md` by `./scripts/preflight.sh`.
 
+## [0.5.0] - 2026-11-28
+
+### Phase 5: Consolidation & Real Conversational CPU Inference (Milestones 5A–5C)
+- **GGUF Quant Audit & Teacher-Forced Logit Parity (`5A`):** Exported `SUPPORTED_GEMV_TYPES` / `SUPPORTED_ROW_TYPES` (with exhaustive `0..=40` test), added `moelith info --gguf [--strict]`, FP64 log-softmax `kl_divergence_logits`, `moelith eval-tokens --compare-logits` / `--dump-logits` (`MLTLOG01`), and `tests/parity/check_llamacpp_parity.py` + `dump_llama_logits.c` linking system `libllama.so` (`b1b770d90d`). Verified `Qwen3-4B-Q4_K_M` teacher-forced parity at **`mean_kl = 8.240242e-4` (`< 1e-3`)**, **`13/13` top-1**, **`11/11` clear-margin (`>= 0.5` logits)** vs `llama.cpp` GPU (`docs/benchmarks/tier1-parity-qwen3-4b.md`). Reconciled Phase 2 CSV ratios (`8.92×` verified via `scripts/verify_benchmark_ratios.py`) and updated `README.md` with an honest Subsystem Status Matrix.
+- **RFC-0001 `SliceKind::Tokenizer` (`MLTTOK01`), Full GGUF BPE & Hardening (`5B`):** Amended RFC-0001 §2.4 with `SliceKind::Tokenizer = 5` (`MLTTOK01`, 4096 B-aligned, SHA-256 verified). Implemented native Byte-Level BPE (`fancy-regex`) + model-provided Jinja2 chat templates (`minijinja` + `minijinja-contrib` `pycompat`, `enable_thinking` toggle) + multi-byte UTF-8 streaming decode — verified **8/8 bit-exact parity** against `llama-tokenize` on committed untrimmed Apache-2.0 `qwen3_vocab_only.gguf` CI fixture. Added persistent `rayon` row-parallel CPU GEMV (`rows >= 1024`, `MOELITH_THREADS`), `bytemuck` zero-copy weight views, precomputed `RopeTable`, explicit `qwen3`/`qwen3moe` arch gating, hard `LayerKvCache` context limit, and bounded `VtmEngine::trace_ring` (`16,384` events).
+- **Real Per-Token Streaming `moelithd` & Explicit Concurrency (`5C`):** Replaced placeholder token output with real prompt prefill, true per-token `Connection: close` SSE streaming, stop-token/stop-string truncation, pre-prefill `400` context-limit rejection, `422` on `TileOnly`, lock-free `/health`/`/models`/`/metrics`, `503 Busy` (`Retry-After: 1`) contention guard, `catch_unwind` panic-and-unload recovery, and bounded TCP connections. Verified live `Qwen3-4B-Q4_K_M` streaming chat (`"The capital of France is Paris."`, `246.4 ms` load, `0.59 tok/s` prefill / `0.61 tok/s` decode at `MOELITH_THREADS=8`, `docs/benchmarks/v0.5.0-cpu-qwen3-4b.md`).
+
 ## [0.4.0] - 2026-11-28
 
 ### Phase 4: Asymmetric Hardware Mesh, Metal MSL & Grammar-Constrained Speculative Pruning

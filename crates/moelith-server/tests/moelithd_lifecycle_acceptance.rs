@@ -168,7 +168,6 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 
 struct HttpResponse {
     status_line: String,
-    headers: String,
     body: String,
 }
 
@@ -200,10 +199,8 @@ fn send_http(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> 
         .expect("HTTP response must separate headers and body");
     let mut lines = head.lines();
     let status_line = lines.next().expect("status line").to_owned();
-    let headers = lines.collect::<Vec<_>>().join("\n");
     HttpResponse {
         status_line,
-        headers,
         body: body_part.to_owned(),
     }
 }
@@ -264,60 +261,8 @@ fn write_real_temp_mlt() -> PathBuf {
     mlt_path
 }
 
-fn assert_sse_stream_valid(sse_resp: &HttpResponse) {
-    assert!(sse_resp.status_line.contains("200 OK"));
-    assert!(
-        sse_resp
-            .headers
-            .to_ascii_lowercase()
-            .contains("content-type: text/event-stream"),
-        "missing text/event-stream header: {}",
-        sse_resp.headers
-    );
-    let data_lines: Vec<&str> = sse_resp
-        .body
-        .lines()
-        .filter(|line| line.starts_with("data: "))
-        .collect();
-    assert!(
-        data_lines.len() >= 2,
-        "expected SSE chunks + [DONE], got: {}",
-        sse_resp.body
-    );
-    assert_eq!(
-        *data_lines.last().expect("last SSE data line"),
-        "data: [DONE]",
-        "SSE stream must end with data: [DONE]"
-    );
-    let first_chunk: Value = serde_json::from_str(
-        data_lines[0]
-            .strip_prefix("data: ")
-            .expect("strip data prefix"),
-    )
-    .expect("first SSE chunk must be valid JSON");
-    assert_eq!(first_chunk["object"], "chat.completion.chunk");
-}
-
-fn assert_metrics_loaded_and_reads(metrics: &HttpResponse) {
-    assert!(metrics.status_line.contains("200 OK"));
-    assert!(
-        metrics.body.lines().any(|l| l == "moelith_model_loaded 1"),
-        "metrics missing moelith_model_loaded 1:\n{}",
-        metrics.body
-    );
-    let nvme_reads: u64 = metrics
-        .body
-        .lines()
-        .find_map(|l| l.strip_prefix("moelith_vtm_nvme_reads_total "))
-        .and_then(|v| v.trim().parse().ok())
-        .expect("metrics missing numeric moelith_vtm_nvme_reads_total");
-    assert!(
-        nvme_reads >= 1,
-        "expected moelith_vtm_nvme_reads_total >= 1, got {nvme_reads}"
-    );
-}
-
 #[test]
+#[allow(clippy::too_many_lines)]
 fn moelithd_full_http_sse_lifecycle_over_real_loopback_socket() {
     let mlt_path = write_real_temp_mlt();
     let expected_model_id = mlt_path
@@ -357,11 +302,28 @@ fn moelithd_full_http_sse_lifecycle_over_real_loopback_socket() {
         unloaded_chat.status_line
     );
 
-    // c. POST /v1/admin/load with real .mlt path -> 200 OK, loaded == true
-    let load_req = serde_json::json!({
+    // c1. POST /v1/admin/load on tile-only container WITHOUT allow_tile_only -> 400 Bad Request
+    // (real load error surfaced; never silently falls back to TileOnly).
+    let strict_load_req = serde_json::json!({
         "path": mlt_path.to_str().expect("utf8 mlt path"),
         "vram_budget_mb": 64,
         "ram_budget_mb": 128
+    })
+    .to_string();
+    let strict_load_resp = send_http(addr, "POST", "/v1/admin/load", Some(&strict_load_req));
+    assert!(
+        strict_load_resp.status_line.contains("400 Bad Request"),
+        "expected 400 on tile-only without allow_tile_only, got: {}: {}",
+        strict_load_resp.status_line,
+        strict_load_resp.body
+    );
+
+    // c2. POST /v1/admin/load with allow_tile_only=true -> 200 OK, loaded == true
+    let load_req = serde_json::json!({
+        "path": mlt_path.to_str().expect("utf8 mlt path"),
+        "vram_budget_mb": 64,
+        "ram_budget_mb": 128,
+        "allow_tile_only": true
     })
     .to_string();
     let load_resp = send_http(addr, "POST", "/v1/admin/load", Some(&load_req));
@@ -386,20 +348,30 @@ fn moelithd_full_http_sse_lifecycle_over_real_loopback_socket() {
     assert_eq!(data[0]["id"], expected_model_id);
     assert_eq!(data[0]["arch"], "qwen3_moe");
 
-    // e. POST /v1/chat/completions with "stream": true -> 200 OK, SSE chunks + data: [DONE]
+    // e. POST /v1/chat/completions on TileOnly -> 422 Unprocessable Entity (no fake tokens)
     let sse_req = serde_json::json!({
         "model": expected_model_id,
-        "messages": [{"role": "user", "content": "verify sse stream"}],
+        "messages": [{"role": "user", "content": "verify tile-only rejection"}],
         "max_tokens": 8,
         "stream": true
     })
     .to_string();
     let sse_resp = send_http(addr, "POST", "/v1/chat/completions", Some(&sse_req));
-    assert_sse_stream_valid(&sse_resp);
+    assert!(
+        sse_resp.status_line.contains("422 Unprocessable Entity"),
+        "expected 422 on TileOnly chat, got: {}: {}",
+        sse_resp.status_line,
+        sse_resp.body
+    );
 
-    // f. GET /metrics -> 200 OK, moelith_model_loaded 1 and moelith_vtm_nvme_reads_total >= 1
+    // f. GET /metrics -> 200 OK, moelith_model_loaded 1
     let metrics = send_http(addr, "GET", "/metrics", None);
-    assert_metrics_loaded_and_reads(&metrics);
+    assert!(metrics.status_line.contains("200 OK"));
+    assert!(
+        metrics.body.lines().any(|l| l == "moelith_model_loaded 1"),
+        "metrics missing moelith_model_loaded 1:\n{}",
+        metrics.body
+    );
 
     // g. POST /v1/admin/unload -> 200 OK, unloaded == true
     let unload_resp = send_http(addr, "POST", "/v1/admin/unload", Some("{}"));

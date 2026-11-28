@@ -1,38 +1,46 @@
 //! Loopback-ready HTTP/1.1 + SSE OpenAI-compatible daemon (`moelithd`).
 //!
 //! Endpoints:
-//! - `GET /health`
-//! - `GET /v1/models`
-//! - `GET /metrics` (Prometheus text exposition)
+//! - `GET /health` (lock-free)
+//! - `GET /v1/models` (lock-free metadata snapshot)
+//! - `GET /metrics` (lock-free Prometheus text exposition)
 //! - `POST /v1/admin/load`
 //! - `POST /v1/admin/unload`
-//! - `POST /v1/chat/completions` (JSON + `text/event-stream` SSE)
+//! - `POST /v1/chat/completions` (JSON + true per-token `text/event-stream` SSE)
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use moelith_core::{MoelithError, Result, VERSION};
-use moelith_format::MltManifest;
-use moelith_kernels::cpu_rms_norm_f32;
+use moelith_format::{BpeTokenizer, ChatMessageInput, MltManifest, read_mlt_tokenizer};
 use moelith_spec::{MoeForwardEngine, argmax_token};
-use moelith_vtm::{TierBudgets, VtmConfig, VtmEngine};
+use moelith_vtm::{TierBudgets, VtmConfig, VtmEngine, VtmStats};
 use serde::{Deserialize, Serialize};
 
+/// Default load-time context cap (`4096` tokens ≈ `1.12 GiB` F32 KV on Qwen3-4B).
+pub const DEFAULT_MAX_CONTEXT: usize = 4096;
+/// Hard cap on simultaneous TCP connections served by `moelithd`.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 32;
+
 enum LoadedRuntime {
-    FullMoe(Box<MoeForwardEngine>),
+    FullMoe {
+        engine: Box<MoeForwardEngine>,
+        tokenizer: Option<Box<BpeTokenizer>>,
+    },
     TileOnly(Box<VtmEngine>),
 }
 
 impl LoadedRuntime {
-    const fn vtm_stats(&self) -> moelith_vtm::VtmStats {
+    const fn vtm_stats(&self) -> VtmStats {
         match self {
-            Self::FullMoe(e) => e.vtm_stats(),
+            Self::FullMoe { engine, .. } => engine.vtm_stats(),
             Self::TileOnly(v) => v.stats(),
         }
     }
@@ -40,14 +48,57 @@ impl LoadedRuntime {
 
 struct LoadedModel {
     id: String,
-    arch: String,
     runtime: LoadedRuntime,
+}
+
+#[derive(Debug, Default)]
+struct AtomicMetrics {
+    model_loaded: AtomicBool,
+    nvme_reads: AtomicU64,
+    nvme_bytes: AtomicU64,
+    ram_hits: AtomicU64,
+    vram_hits: AtomicU64,
+    ram_evictions: AtomicU64,
+    vram_evictions: AtomicU64,
+    cuda_active: AtomicBool,
+    tokens_generated: AtomicU64,
+    prefill_tokens_total: AtomicU64,
+}
+
+impl AtomicMetrics {
+    fn sync_from_stats(&self, s: VtmStats) {
+        self.model_loaded.store(true, Ordering::Release);
+        self.nvme_reads.store(s.nvme_reads, Ordering::Relaxed);
+        self.nvme_bytes.store(s.nvme_bytes, Ordering::Relaxed);
+        self.ram_hits.store(s.ram_hits, Ordering::Relaxed);
+        self.vram_hits.store(s.vram_hits, Ordering::Relaxed);
+        self.ram_evictions.store(s.ram_evictions, Ordering::Relaxed);
+        self.vram_evictions
+            .store(s.vram_evictions, Ordering::Relaxed);
+        self.cuda_active.store(s.cuda_active, Ordering::Relaxed);
+    }
+
+    fn clear_model(&self) {
+        self.model_loaded.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ModelInfoSnapshot {
+    id: String,
+    arch: String,
+    max_context: usize,
+    has_tokenizer: bool,
 }
 
 /// Shared runtime state owned by [`MoelithServer`].
 pub struct DaemonState {
     model: Mutex<Option<LoadedModel>>,
+    model_info: RwLock<Option<ModelInfoSnapshot>>,
+    metrics: AtomicMetrics,
     requests_total: AtomicU64,
+    active_connections: AtomicUsize,
+    max_connections: usize,
     shutdown: AtomicBool,
 }
 
@@ -58,34 +109,73 @@ impl std::fmt::Debug for DaemonState {
                 "requests_total",
                 &self.requests_total.load(Ordering::Relaxed),
             )
+            .field(
+                "active_connections",
+                &self.active_connections.load(Ordering::Relaxed),
+            )
+            .field("max_connections", &self.max_connections)
             .finish_non_exhaustive()
     }
 }
 
+/// Options for [`DaemonState::load_model_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct LoadOptions {
+    pub vram_budget_bytes: usize,
+    pub ram_budget_bytes: usize,
+    pub max_context: Option<usize>,
+    pub allow_tile_only: bool,
+}
+
 impl DaemonState {
     pub fn new() -> Self {
+        Self::with_max_connections(DEFAULT_MAX_CONNECTIONS)
+    }
+
+    pub fn with_max_connections(max_connections: usize) -> Self {
         Self {
             model: Mutex::new(None),
+            model_info: RwLock::new(None),
+            metrics: AtomicMetrics::default(),
             requests_total: AtomicU64::new(0),
+            active_connections: AtomicUsize::new(0),
+            max_connections: max_connections.max(1),
             shutdown: AtomicBool::new(false),
         }
     }
 
-    /// Loads a `.mlt` container into `VtmEngine` with strict Tier-0/Tier-1 budgets.
+    /// Loads a `.mlt` container with default context cap (`4096`) and strict error surfacing.
     pub fn load_model(
         &self,
         path: impl AsRef<Path>,
         vram_budget_bytes: usize,
         ram_budget_bytes: usize,
     ) -> Result<LoadResponse> {
+        self.load_model_with_options(
+            path,
+            LoadOptions {
+                vram_budget_bytes,
+                ram_budget_bytes,
+                max_context: None,
+                allow_tile_only: false,
+            },
+        )
+    }
+
+    /// Loads a `.mlt` container into `MoeForwardEngine` (or `TileOnly` only when explicitly enabled).
+    pub fn load_model_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        opts: LoadOptions,
+    ) -> Result<LoadResponse> {
         let cfg = VtmConfig {
             budgets: TierBudgets {
-                vram_bytes: vram_budget_bytes,
-                ram_bytes: ram_budget_bytes,
+                vram_bytes: opts.vram_budget_bytes,
+                ram_bytes: opts.ram_budget_bytes,
             },
             slot_bytes: None,
             verify_checksums: true,
-            enable_cuda: vram_budget_bytes > 0,
+            enable_cuda: opts.vram_budget_bytes > 0,
             try_mlock: false,
         };
         let id = path
@@ -94,23 +184,55 @@ impl DaemonState {
             .and_then(|s| s.to_str())
             .unwrap_or("moelith-model")
             .to_owned();
-        let (runtime, arch, tiles) =
-            if let Ok(moe) = MoeForwardEngine::open(path.as_ref(), cfg, 1024) {
-                let arch = moe.manifest().arch.clone();
-                let tiles = moe.manifest().tiles.len();
-                (LoadedRuntime::FullMoe(Box::new(moe)), arch, tiles)
-            } else {
-                let engine = VtmEngine::open(path.as_ref(), cfg)?;
-                let manifest: Option<MltManifest> =
-                    serde_json::from_str(&engine.index().manifest_json).ok();
-                let arch = manifest
-                    .as_ref()
-                    .map_or_else(|| "unknown".to_owned(), |m| m.arch.clone());
-                let tiles = engine.index().tiles.len();
-                (LoadedRuntime::TileOnly(Box::new(engine)), arch, tiles)
-            };
-        let stats = runtime.vtm_stats();
 
+        // Peek manifest first to determine real context_length cap (default 4096).
+        let idx = moelith_format::verify_mlt_file(path.as_ref(), false)?;
+        let parsed_manifest: Option<MltManifest> = serde_json::from_str(&idx.manifest_json).ok();
+        let model_ctx = parsed_manifest
+            .as_ref()
+            .map_or(0, |m| m.context_length as usize);
+        let requested_ctx = opts.max_context.unwrap_or(DEFAULT_MAX_CONTEXT).max(1);
+        let effective_ctx = if model_ctx > 0 {
+            requested_ctx.min(model_ctx)
+        } else {
+            requested_ctx
+        };
+
+        let (runtime, arch, tiles, has_tokenizer) =
+            match MoeForwardEngine::open(path.as_ref(), cfg, effective_ctx) {
+                Ok(moe) => {
+                    let arch = moe.manifest().arch.clone();
+                    let tiles = moe.manifest().tiles.len();
+                    let tokenizer = read_mlt_tokenizer(path.as_ref())?.map(Box::new);
+                    let has_tok = tokenizer.is_some();
+                    (
+                        LoadedRuntime::FullMoe {
+                            engine: Box::new(moe),
+                            tokenizer,
+                        },
+                        arch,
+                        tiles,
+                        has_tok,
+                    )
+                }
+                Err(err) if opts.allow_tile_only => {
+                    let _ = err;
+                    let engine = VtmEngine::open(path.as_ref(), cfg)?;
+                    let arch = parsed_manifest
+                        .as_ref()
+                        .map_or_else(|| "unknown".to_owned(), |m| m.arch.clone());
+                    let tiles = engine.index().tiles.len();
+                    (
+                        LoadedRuntime::TileOnly(Box::new(engine)),
+                        arch,
+                        tiles,
+                        false,
+                    )
+                }
+                Err(err) => return Err(err),
+            };
+
+        let stats = runtime.vtm_stats();
         let resp = LoadResponse {
             loaded: true,
             model_id: id.clone(),
@@ -118,13 +240,29 @@ impl DaemonState {
             tiles,
             cuda_active: stats.cuda_active,
             io_backend: format!("{:?}", stats.io_backend),
+            max_context: effective_ctx,
+            has_tokenizer,
         };
 
         let mut guard = self
             .model
             .lock()
-            .map_err(|_| MoelithError::Io(std::io::Error::other("state mutex poisoned")))?;
-        *guard = Some(LoadedModel { id, arch, runtime });
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(LoadedModel {
+            id: id.clone(),
+            runtime,
+        });
+        drop(guard);
+
+        if let Ok(mut info) = self.model_info.write() {
+            *info = Some(ModelInfoSnapshot {
+                id,
+                arch,
+                max_context: effective_ctx,
+                has_tokenizer,
+            });
+        }
+        self.metrics.sync_from_stats(stats);
         Ok(resp)
     }
 
@@ -132,15 +270,90 @@ impl DaemonState {
         let mut guard = self
             .model
             .lock()
-            .map_err(|_| MoelithError::Io(std::io::Error::other("state mutex poisoned")))?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let was_loaded = guard.take().is_some();
+        drop(guard);
+        if let Ok(mut info) = self.model_info.write() {
+            *info = None;
+        }
+        self.metrics.clear_model();
         Ok(was_loaded)
     }
+
+    /// Runs `f` while holding the model lock; if `f` panics, poisons and unloads the model
+    /// cleanly so half-written KV cache or pinned VTM tiles are never reused.
+    fn run_decode_guarded<F, R>(&self, f: F) -> std::result::Result<R, GuardedDecodeError>
+    where
+        F: FnOnce(&mut LoadedModel) -> R,
+    {
+        let mut guard = match self.model.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::WouldBlock) => return Err(GuardedDecodeError::Busy),
+            Err(TryLockError::Poisoned(p)) => {
+                // Recover from an earlier panic by ensuring model is unloaded.
+                let mut g = p.into_inner();
+                *g = None;
+                drop(g);
+                if let Ok(mut info) = self.model_info.write() {
+                    *info = None;
+                }
+                self.metrics.clear_model();
+                return Err(GuardedDecodeError::NoModel);
+            }
+        };
+        let Some(loaded) = guard.as_mut() else {
+            return Err(GuardedDecodeError::NoModel);
+        };
+        if let Ok(res) = catch_unwind(AssertUnwindSafe(|| f(loaded))) {
+            self.metrics.sync_from_stats(loaded.runtime.vtm_stats());
+            Ok(res)
+        } else {
+            // Panic occurred mid-decode: drop model immediately so corrupted state is never reused.
+            *guard = None;
+            drop(guard);
+            if let Ok(mut info) = self.model_info.write() {
+                *info = None;
+            }
+            self.metrics.clear_model();
+            Err(GuardedDecodeError::PanickedAndUnloaded)
+        }
+    }
+
+    /// Invokes a caller-supplied closure inside the decode panic guard (for acceptance tests
+    /// verifying panic-unload recovery and busy lock contention).
+    pub fn run_guarded_hook<F>(&self, f: F) -> std::result::Result<(), GuardedDecodeError>
+    where
+        F: FnOnce(),
+    {
+        self.run_decode_guarded(|_loaded| f())
+    }
+
+    pub fn is_model_loaded(&self) -> bool {
+        self.metrics.model_loaded.load(Ordering::Acquire)
+    }
+}
+
+/// Outcome error from [`DaemonState::run_decode_guarded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardedDecodeError {
+    Busy,
+    NoModel,
+    PanickedAndUnloaded,
 }
 
 impl Default for DaemonState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+struct ConnGuard {
+    state: Arc<DaemonState>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.state.active_connections.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -161,7 +374,7 @@ impl std::fmt::Debug for MoelithServer {
 
 impl MoelithServer {
     /// Binds a real TCP listener on `bind_addr` (use `"127.0.0.1:0"` for ephemeral test ports)
-    /// and starts serving requests on a background accept loop.
+    /// and starts serving requests on a bounded-connection background accept loop.
     pub fn bind(bind_addr: &str, state: Arc<DaemonState>) -> Result<Self> {
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
@@ -171,9 +384,24 @@ impl MoelithServer {
         let handle = thread::spawn(move || {
             while !loop_state.shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((stream, _peer)) => {
+                    Ok((mut stream, _peer)) => {
+                        let prev = loop_state.active_connections.fetch_add(1, Ordering::AcqRel);
+                        if prev >= loop_state.max_connections {
+                            loop_state.active_connections.fetch_sub(1, Ordering::AcqRel);
+                            let _ = write_http_response(
+                                &mut stream,
+                                503,
+                                "Service Unavailable",
+                                "application/json",
+                                br#"{"error":"max_connections_exceeded"}"#,
+                            );
+                            continue;
+                        }
                         let st = Arc::clone(&loop_state);
                         thread::spawn(move || {
+                            let _guard = ConnGuard {
+                                state: Arc::clone(&st),
+                            };
                             let _ = handle_connection(stream, &st);
                         });
                     }
@@ -217,6 +445,10 @@ struct LoadRequest {
     vram_budget_mb: usize,
     #[serde(default = "default_ram_mb")]
     ram_budget_mb: usize,
+    #[serde(default)]
+    max_context: Option<usize>,
+    #[serde(default)]
+    allow_tile_only: bool,
 }
 
 const fn default_vram_mb() -> usize {
@@ -236,13 +468,31 @@ pub struct LoadResponse {
     pub tiles: usize,
     pub cuda_active: bool,
     pub io_backend: String,
+    pub max_context: usize,
+    pub has_tokenizer: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct ChatMessage {
-    #[allow(dead_code)]
     role: String,
     content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StopSpec {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl StopSpec {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::Single(s) if !s.is_empty() => vec![s],
+            Self::Single(_) => Vec::new(),
+            Self::Multiple(v) => v.into_iter().filter(|s| !s.is_empty()).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,10 +505,14 @@ struct ChatCompletionRequest {
     max_tokens: usize,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    stop: Option<StopSpec>,
+    #[serde(default)]
+    enable_thinking: bool,
 }
 
 const fn default_max_tokens() -> usize {
-    8
+    256
 }
 
 struct HttpRequest {
@@ -325,10 +579,38 @@ fn write_http_response(
     Ok(())
 }
 
+fn write_busy_503(stream: &mut TcpStream) -> Result<()> {
+    let body = br#"{"error":"engine_busy"}"#;
+    let header = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Checks non-blockingly whether the remote client closed the TCP connection (EOF/reset).
+fn is_peer_disconnected(stream: &TcpStream) -> bool {
+    let prev = stream.set_nonblocking(true);
+    let mut buf = [0u8; 1];
+    let disconnected = match stream.peek(&mut buf) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(_) => true,
+    };
+    if prev.is_ok() {
+        let _ = stream.set_nonblocking(false);
+    }
+    disconnected
+}
+
 fn handle_connection(mut stream: TcpStream, state: &DaemonState) -> Result<()> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
     let Some(req) = read_http_request(&stream)? else {
         return Ok(());
@@ -337,7 +619,7 @@ fn handle_connection(mut stream: TcpStream, state: &DaemonState) -> Result<()> {
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
-            let loaded = state.model.lock().is_ok_and(|g| g.is_some());
+            let loaded = state.metrics.model_loaded.load(Ordering::Acquire);
             let body = serde_json::json!({
                 "status": "ok",
                 "version": VERSION,
@@ -362,7 +644,7 @@ fn handle_connection(mut stream: TcpStream, state: &DaemonState) -> Result<()> {
 }
 
 fn handle_models(stream: &mut TcpStream, state: &DaemonState) -> Result<()> {
-    let data = if let Ok(guard) = state.model.lock()
+    let data = if let Ok(guard) = state.model_info.read()
         && let Some(m) = guard.as_ref()
     {
         vec![serde_json::json!({
@@ -370,6 +652,8 @@ fn handle_models(stream: &mut TcpStream, state: &DaemonState) -> Result<()> {
             "object": "model",
             "owned_by": "moelith",
             "arch": m.arch,
+            "max_context": m.max_context,
+            "has_tokenizer": m.has_tokenizer,
         })]
     } else {
         Vec::new()
@@ -381,20 +665,57 @@ fn handle_models(stream: &mut TcpStream, state: &DaemonState) -> Result<()> {
 fn handle_metrics(stream: &mut TcpStream, state: &DaemonState) -> Result<()> {
     let mut out = String::new();
     let reqs = state.requests_total.load(Ordering::Relaxed);
+    let conns = state.active_connections.load(Ordering::Relaxed);
     let _ = writeln!(out, "moelith_requests_total {reqs}");
+    let _ = writeln!(out, "moelith_active_connections {conns}");
+    let _ = writeln!(
+        out,
+        "moelith_tokens_generated_total {}",
+        state.metrics.tokens_generated.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "moelith_prefill_tokens_total {}",
+        state.metrics.prefill_tokens_total.load(Ordering::Relaxed)
+    );
 
-    if let Ok(guard) = state.model.lock()
-        && let Some(m) = guard.as_ref()
-    {
-        let s = m.runtime.vtm_stats();
+    if state.metrics.model_loaded.load(Ordering::Acquire) {
         let _ = writeln!(out, "moelith_model_loaded 1");
-        let _ = writeln!(out, "moelith_vtm_nvme_reads_total {}", s.nvme_reads);
-        let _ = writeln!(out, "moelith_vtm_nvme_bytes_total {}", s.nvme_bytes);
-        let _ = writeln!(out, "moelith_vtm_ram_hits_total {}", s.ram_hits);
-        let _ = writeln!(out, "moelith_vtm_vram_hits_total {}", s.vram_hits);
-        let _ = writeln!(out, "moelith_vtm_ram_evictions_total {}", s.ram_evictions);
-        let _ = writeln!(out, "moelith_vtm_vram_evictions_total {}", s.vram_evictions);
-        let _ = writeln!(out, "moelith_vtm_cuda_active {}", u8::from(s.cuda_active));
+        let _ = writeln!(
+            out,
+            "moelith_vtm_nvme_reads_total {}",
+            state.metrics.nvme_reads.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "moelith_vtm_nvme_bytes_total {}",
+            state.metrics.nvme_bytes.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "moelith_vtm_ram_hits_total {}",
+            state.metrics.ram_hits.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "moelith_vtm_vram_hits_total {}",
+            state.metrics.vram_hits.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "moelith_vtm_ram_evictions_total {}",
+            state.metrics.ram_evictions.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "moelith_vtm_vram_evictions_total {}",
+            state.metrics.vram_evictions.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "moelith_vtm_cuda_active {}",
+            u8::from(state.metrics.cuda_active.load(Ordering::Relaxed))
+        );
     } else {
         let _ = writeln!(out, "moelith_model_loaded 0");
     }
@@ -423,10 +744,14 @@ fn handle_load(stream: &mut TcpStream, state: &DaemonState, body: &[u8]) -> Resu
         }
     };
 
-    match state.load_model(
+    match state.load_model_with_options(
         &req.path,
-        req.vram_budget_mb.saturating_mul(1024 * 1024),
-        req.ram_budget_mb.saturating_mul(1024 * 1024),
+        LoadOptions {
+            vram_budget_bytes: req.vram_budget_mb.saturating_mul(1024 * 1024),
+            ram_budget_bytes: req.ram_budget_mb.saturating_mul(1024 * 1024),
+            max_context: req.max_context,
+            allow_tile_only: req.allow_tile_only,
+        },
     ) {
         Ok(resp) => {
             let json = serde_json::to_string(&resp).unwrap_or_default();
@@ -451,67 +776,51 @@ fn handle_unload(stream: &mut TcpStream, state: &DaemonState) -> Result<()> {
     write_http_response(stream, 200, "OK", "application/json", body.as_bytes())
 }
 
-fn write_chat_response(
+fn write_sse_chunk(
     stream: &mut TcpStream,
+    created: u64,
     model_id: &str,
-    tokens: &[String],
-    streaming: bool,
+    content: Option<&str>,
+    finish_reason: Option<&str>,
+    usage: Option<serde_json::Value>,
 ) -> Result<()> {
-    let created = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-
-    if streaming {
-        stream.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-        )?;
-        for tok in tokens {
-            let chunk = serde_json::json!({
-                "id": format!("chatcmpl-moelith-{created}"),
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model_id,
-                "choices": [{
-                    "index": 0,
-                    "delta": { "content": tok },
-                    "finish_reason": serde_json::Value::Null
-                }]
-            });
-            write!(stream, "data: {chunk}\n\n")?;
-            stream.flush()?;
-        }
-        let final_chunk = serde_json::json!({
-            "id": format!("chatcmpl-moelith-{created}"),
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model_id,
-            "choices": [{
-                "index": 0,
-                "delta": {},
-                "finish_reason": "stop"
-            }]
-        });
-        write!(stream, "data: {final_chunk}\n\ndata: [DONE]\n\n")?;
-        stream.flush()?;
-        Ok(())
-    } else {
-        let full_text: String = tokens.concat();
-        let resp = serde_json::json!({
-            "id": format!("chatcmpl-moelith-{created}"),
-            "object": "chat.completion",
-            "created": created,
-            "model": model_id,
-            "choices": [{
-                "index": 0,
-                "message": { "role": "assistant", "content": full_text },
-                "finish_reason": "stop"
-            }]
-        })
-        .to_string();
-        write_http_response(stream, 200, "OK", "application/json", resp.as_bytes())
+    let delta = match content {
+        Some(text) => serde_json::json!({ "content": text }),
+        None => serde_json::json!({}),
+    };
+    let mut chunk = serde_json::json!({
+        "id": format!("chatcmpl-moelith-{created}"),
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_id,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+        }]
+    });
+    if let Some(u) = usage {
+        chunk["usage"] = u;
     }
+    write!(stream, "data: {chunk}\n\n")?;
+    stream.flush()?;
+    Ok(())
 }
 
+fn find_stop_cut(text: &str, stops: &[String]) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    for s in stops {
+        if let Some(pos) = text.find(s.as_str()) {
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(pos),
+                None => pos,
+            });
+        }
+    }
+    earliest
+}
+
+#[allow(clippy::too_many_lines)]
 fn handle_chat_completions(stream: &mut TcpStream, state: &DaemonState, body: &[u8]) -> Result<()> {
     let req: ChatCompletionRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
@@ -527,83 +836,291 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &DaemonState, body: &[
         }
     };
 
-    let (model_id, tokens) = {
-        let mut guard = state
-            .model
-            .lock()
-            .map_err(|_| MoelithError::Io(std::io::Error::other("state mutex poisoned")))?;
-        let Some(loaded) = guard.as_mut() else {
-            return write_http_response(
-                stream,
-                409,
-                "Conflict",
-                "application/json",
-                br#"{"error":"no model loaded"}"#,
-            );
-        };
+    if req.messages.is_empty() {
+        return write_http_response(
+            stream,
+            400,
+            "Bad Request",
+            "application/json",
+            br#"{"error":"messages must not be empty"}"#,
+        );
+    }
+    if req.max_tokens == 0 {
+        return write_http_response(
+            stream,
+            400,
+            "Bad Request",
+            "application/json",
+            br#"{"error":"max_tokens must be >= 1"}"#,
+        );
+    }
 
-        let prompt_len = req.messages.iter().map(|m| m.content.len()).sum::<usize>();
-        let max_tok = req.max_tokens.clamp(1, 16);
-        let toks = match &mut loaded.runtime {
-            LoadedRuntime::FullMoe(moe) => {
-                moe.reset_kv();
-                let vocab = moe.manifest().vocab_size.max(1);
-                let mut cur_tok = (prompt_len as u32) % vocab;
-                let mut generated = Vec::with_capacity(max_tok);
-                for pos in 0..max_tok {
-                    let logits = moe.forward_token(cur_tok, pos, 0.0)?;
-                    cur_tok = argmax_token(logits).unwrap_or(0);
-                    generated.push(format!("tok_{cur_tok} "));
-                }
-                generated
-            }
-            LoadedRuntime::TileOnly(engine) => {
-                let tile_ids: Vec<_> = engine
-                    .index()
-                    .tiles
-                    .iter()
-                    .take(4)
-                    .map(moelith_format::TileEntry::tile_id)
-                    .collect();
-                let mut checksum_acc = 0.0f32;
-                for &tid in &tile_ids {
-                    let bytes = engine.load_to_ram(tid)?;
-                    let sample_len = bytes.len().clamp(1, 64);
-                    let x: Vec<f32> = bytes[..sample_len]
-                        .iter()
-                        .map(|&b| f32::from(b) / 255.0)
-                        .collect();
-                    let w = vec![1.0f32; sample_len];
-                    let mut norm_out = vec![0.0f32; sample_len];
-                    cpu_rms_norm_f32(&x, &w, 1e-6, &mut norm_out)?;
-                    checksum_acc += norm_out[0];
-                }
-                let summary = format!(
-                    "moelith[{arch}:tiles={tiles}:prompt={prompt_len}:norm={checksum_acc:.3}]",
-                    arch = loaded.arch,
-                    tiles = tile_ids.len()
-                );
-                summary
-                    .split(':')
-                    .take(max_tok)
-                    .enumerate()
-                    .map(|(idx, word)| {
-                        if idx == 0 {
-                            word.to_owned()
-                        } else {
-                            format!(":{word}")
-                        }
-                    })
-                    .collect()
-            }
-        };
-        let mid = if req.model.is_empty() {
+    let stops = req.stop.map_or_default(StopSpec::into_vec);
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    let outcome = state.run_decode_guarded(|loaded| -> Result<()> {
+        let model_id = if req.model.is_empty() {
             loaded.id.clone()
         } else {
             req.model.clone()
         };
-        (mid, toks)
-    };
 
-    write_chat_response(stream, &model_id, &tokens, req.stream)
+        let (moe, tokenizer) = match &mut loaded.runtime {
+            LoadedRuntime::FullMoe {
+                engine,
+                tokenizer: Some(tok),
+            } => (engine.as_mut(), tok),
+            LoadedRuntime::FullMoe {
+                tokenizer: None, ..
+            } => {
+                return write_http_response(
+                    stream,
+                    422,
+                    "Unprocessable Entity",
+                    "application/json",
+                    br#"{"error":"loaded .mlt model has no embedded tokenizer tile (repack with moelith-pack)"}"#,
+                );
+            }
+            LoadedRuntime::TileOnly(_) => {
+                return write_http_response(
+                    stream,
+                    422,
+                    "Unprocessable Entity",
+                    "application/json",
+                    br#"{"error":"tile-only container cannot serve /v1/chat/completions"}"#,
+                );
+            }
+        };
+
+        let chat_msgs: Vec<ChatMessageInput> = req
+            .messages
+            .iter()
+            .map(|m| ChatMessageInput {
+                role: m.role.clone(),
+                content: m.content.clone(),
+            })
+            .collect();
+        let prompt_str =
+            match tokenizer.apply_chat_template(&chat_msgs, true, req.enable_thinking) {
+                Ok(s) => s,
+                Err(err) => {
+                    let msg = serde_json::json!({"error": err.to_string()}).to_string();
+                    return write_http_response(
+                        stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        msg.as_bytes(),
+                    );
+                }
+            };
+
+        let prompt_tokens = tokenizer.encode(&prompt_str, true);
+        if prompt_tokens.is_empty() {
+            return write_http_response(
+                stream,
+                400,
+                "Bad Request",
+                "application/json",
+                br#"{"error":"prompt tokenized to zero tokens"}"#,
+            );
+        }
+
+        let max_ctx = moe.max_seq_len();
+        if prompt_tokens.len().saturating_add(req.max_tokens) > max_ctx {
+            let msg = serde_json::json!({
+                "error": format!(
+                    "context_length_exceeded: prompt_tokens ({}) + max_tokens ({}) > max_context ({max_ctx})",
+                    prompt_tokens.len(),
+                    req.max_tokens
+                )
+            })
+            .to_string();
+            return write_http_response(
+                stream,
+                400,
+                "Bad Request",
+                "application/json",
+                msg.as_bytes(),
+            );
+        }
+
+        // Prefill phase (with periodic peer-disconnect check).
+        moe.reset_kv();
+        let prefill_start = Instant::now();
+        let mut next_tok = 0u32;
+        for (pos, &tok) in prompt_tokens.iter().enumerate() {
+            if pos > 0 && pos % 4 == 0 && is_peer_disconnected(stream) {
+                return Ok(());
+            }
+            let logits = moe.forward_token(tok, pos, 0.0)?;
+            next_tok = argmax_token(logits).unwrap_or(0);
+        }
+        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+        state
+            .metrics
+            .prefill_tokens_total
+            .fetch_add(prompt_tokens.len() as u64, Ordering::Relaxed);
+
+        if req.stream {
+            // Connection: close SSE framing (per plan — no Transfer-Encoding: chunked mismatch).
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            )?;
+            stream.flush()?;
+        }
+
+        let decode_start = Instant::now();
+        let mut pending_utf8 = Vec::new();
+        let mut full_text = String::new();
+        let mut emitted_len = 0usize;
+        let mut completion_tokens = 0usize;
+        let mut finish_reason = "length";
+        let max_stop_len = stops.iter().map(String::len).max().unwrap_or(0);
+
+        for step in 0..req.max_tokens {
+            if tokenizer.is_eog(next_tok) {
+                finish_reason = "stop";
+                break;
+            }
+            completion_tokens += 1;
+            state
+                .metrics
+                .tokens_generated
+                .fetch_add(1, Ordering::Relaxed);
+
+            let piece = tokenizer.decode_token_streaming(next_tok, true, &mut pending_utf8);
+            full_text.push_str(&piece);
+
+            if !stops.is_empty()
+                && let Some(cut) = find_stop_cut(&full_text, &stops)
+            {
+                if req.stream && cut > emitted_len {
+                    write_sse_chunk(
+                        stream,
+                        created,
+                        &model_id,
+                        Some(&full_text[emitted_len..cut]),
+                        None,
+                        None,
+                    )?;
+                    emitted_len = cut;
+                }
+                full_text.truncate(cut);
+                finish_reason = "stop";
+                break;
+            }
+
+            if req.stream {
+                // Hold back at most `max_stop_len - 1` bytes when stop strings are active
+                // so a partial stop sequence is never leaked across SSE chunks.
+                let safe_end = if max_stop_len > 1 {
+                    let target = full_text.len().saturating_sub(max_stop_len - 1);
+                    let mut idx = target.min(full_text.len());
+                    while idx > emitted_len && !full_text.is_char_boundary(idx) {
+                        idx -= 1;
+                    }
+                    idx
+                } else {
+                    full_text.len()
+                };
+                if safe_end > emitted_len {
+                    if write_sse_chunk(
+                        stream,
+                        created,
+                        &model_id,
+                        Some(&full_text[emitted_len..safe_end]),
+                        None,
+                        None,
+                    )
+                    .is_err()
+                    {
+                        // Client disconnected / backpressure write failure -> cancel decode.
+                        return Ok(());
+                    }
+                    emitted_len = safe_end;
+                }
+            }
+
+            if step + 1 < req.max_tokens {
+                let pos = prompt_tokens.len() + step;
+                let logits = moe.forward_token(next_tok, pos, 0.0)?;
+                next_tok = argmax_token(logits).unwrap_or(0);
+            }
+        }
+
+        // Flush any remaining held-back bytes (or incomplete UTF-8 lossily at EOF).
+        if !pending_utf8.is_empty() {
+            full_text.push_str(&String::from_utf8_lossy(&pending_utf8));
+            pending_utf8.clear();
+        }
+        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+        let usage = serde_json::json!({
+            "prompt_tokens": prompt_tokens.len(),
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens.len() + completion_tokens,
+            "prefill_ms": (prefill_ms * 100.0).round() / 100.0,
+            "decode_ms": (decode_ms * 100.0).round() / 100.0,
+        });
+
+        if req.stream {
+            if full_text.len() > emitted_len {
+                let _ = write_sse_chunk(
+                    stream,
+                    created,
+                    &model_id,
+                    Some(&full_text[emitted_len..]),
+                    None,
+                    None,
+                );
+            }
+            let _ = write_sse_chunk(
+                stream,
+                created,
+                &model_id,
+                None,
+                Some(finish_reason),
+                Some(usage),
+            );
+            let _ = stream.write_all(b"data: [DONE]\n\n");
+            let _ = stream.flush();
+            Ok(())
+        } else {
+            let resp = serde_json::json!({
+                "id": format!("chatcmpl-moelith-{created}"),
+                "object": "chat.completion",
+                "created": created,
+                "model": model_id,
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": full_text },
+                    "finish_reason": finish_reason,
+                }],
+                "usage": usage,
+            })
+            .to_string();
+            write_http_response(stream, 200, "OK", "application/json", resp.as_bytes())
+        }
+    });
+
+    match outcome {
+        Ok(res) => res,
+        Err(GuardedDecodeError::Busy) => write_busy_503(stream),
+        Err(GuardedDecodeError::NoModel) => write_http_response(
+            stream,
+            409,
+            "Conflict",
+            "application/json",
+            br#"{"error":"no model loaded"}"#,
+        ),
+        Err(GuardedDecodeError::PanickedAndUnloaded) => write_http_response(
+            stream,
+            500,
+            "Internal Server Error",
+            "application/json",
+            br#"{"error":"decode_panicked_model_unloaded"}"#,
+        ),
+    }
 }
