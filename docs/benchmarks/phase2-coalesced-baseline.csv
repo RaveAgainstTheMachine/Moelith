@@ -1,6 +1,6 @@
 mode,batch_k,cache_bias_eps,tokens,elapsed_ms,tok_s,nvme_reads,nvme_bytes,ram_evictions,vram_evictions,io_reduction,mean_kl_div,max_abs_err,io_backend,cuda_active
-sequential_k1,1,0.0000,64,957.777,66.82,595,243707904,577,813,1.0000,0.000000e0,0.000000e0,IoUringDirect,true
-coalesced_k8,8,0.0000,64,713.399,89.71,59,23379968,41,110,8.0000,0.000000e0,1.220703e-4,IoUringDirect,true
-coalesced_k8,8,0.0100,64,702.874,91.05,68,27332608,50,111,8.0000,0.000000e0,1.220703e-4,IoUringDirect,true
-coalesced_k8,8,0.0500,64,696.437,91.90,64,25563136,46,114,8.0000,0.000000e0,1.220703e-4,IoUringDirect,true
-coalesced_k8,8,0.1000,64,695.838,91.98,67,26890240,49,112,8.0000,0.000000e0,1.220703e-4,IoUringDirect,true
+sequential_k1,1,0.0000,64,876.325,73.03,506,204689408,488,899,1.0000,0.000000e0,0.000000e0,IoUringDirect,true
+coalesced_k8,8,0.0000,64,687.746,93.06,58,22937600,40,110,8.0000,0.000000e0,1.220703e-4,IoUringDirect,true
+coalesced_k8,8,0.0100,64,689.068,92.88,66,26447872,48,111,8.0000,0.000000e0,1.220703e-4,IoUringDirect,true
+coalesced_k8,8,0.0500,64,689.619,92.80,67,26890240,49,114,8.0000,0.000000e0,1.220703e-4,IoUringDirect,true
+coalesced_k8,8,0.1000,64,688.994,92.89,65,26005504,47,114,8.0000,0.000000e0,1.220703e-4,IoUringDirect,true
