@@ -6,6 +6,7 @@ use std::time::Instant;
 use moelith_core::Result;
 use moelith_vtm::{IoBackendKind, VtmConfig};
 
+use crate::backend::ComputeBackend;
 use crate::forward::MoeForwardEngine;
 
 /// Single point on the Phase 2 `(cache_bias_eps, KL-div, NVMe reads, tok/s)` Pareto curve.
@@ -101,8 +102,14 @@ pub fn run_phase2_pareto_bench(
     let mut results = Vec::with_capacity(1 + eps_sweep.len());
     let max_seq = tokens.len() + 16;
 
-    // 1. Sequential K=1 reference baseline (eps = 0.0).
-    let mut seq_engine = MoeForwardEngine::open(mlt_path.as_ref(), vtm_cfg, max_seq)?;
+    // 1. Sequential K=1 reference baseline (eps = 0.0, matched CPU backend for apples-to-apples
+    // cache-tier comparison against CPU `forward_batch_coalesced`).
+    let mut seq_engine = MoeForwardEngine::open_with_backend(
+        mlt_path.as_ref(),
+        vtm_cfg,
+        max_seq,
+        ComputeBackend::Cpu,
+    )?;
     let mut ref_logits = Vec::with_capacity(tokens.len());
     let t0 = Instant::now();
     for (pos, &tok) in tokens.iter().enumerate() {

@@ -554,21 +554,35 @@ fn main() -> ExitCode {
         Some("bench") => {
             let Some(path) = args.get(1) else {
                 eprintln!(
-                    "usage: moelith bench <path.mlt> [--tokens N] [--batch-k K] [--ram-mb M] [--vram-mb V]"
+                    "usage: moelith bench <path.mlt> [--tokens N|t1,t2,...] [--batch-k K] [--ram-mb M] [--vram-mb V] [--eps e1,e2,...] [--spec-decode --max-new N]"
                 );
                 return ExitCode::FAILURE;
             };
             let mut n_tokens = 32usize;
+            let mut explicit_tokens: Option<Vec<u32>> = None;
             let mut batch_k = 8usize;
             let mut ram_mb = 64usize;
             let mut vram_mb = 32usize;
+            let mut eps_sweep: Vec<f32> = vec![0.0, 0.01, 0.05, 0.10];
+            let mut spec_decode = false;
+            let mut max_new = 32usize;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
                     "--tokens" => {
                         i += 1;
-                        if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
-                            n_tokens = v;
+                        if let Some(raw) = args.get(i) {
+                            if raw.contains(',') {
+                                let parsed: Vec<u32> = raw
+                                    .split(',')
+                                    .filter_map(|s| s.trim().parse::<u32>().ok())
+                                    .collect();
+                                if !parsed.is_empty() {
+                                    explicit_tokens = Some(parsed);
+                                }
+                            } else if let Ok(v) = raw.parse::<usize>() {
+                                n_tokens = v;
+                            }
                         }
                     }
                     "--batch-k" => {
@@ -589,6 +603,27 @@ fn main() -> ExitCode {
                             vram_mb = v;
                         }
                     }
+                    "--eps" => {
+                        i += 1;
+                        if let Some(raw) = args.get(i) {
+                            let parsed: Vec<f32> = raw
+                                .split(',')
+                                .filter_map(|s| s.trim().parse::<f32>().ok())
+                                .collect();
+                            if !parsed.is_empty() {
+                                eps_sweep = parsed;
+                            }
+                        }
+                    }
+                    "--spec-decode" => {
+                        spec_decode = true;
+                    }
+                    "--max-new" => {
+                        i += 1;
+                        if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                            max_new = v;
+                        }
+                    }
                     _ => {}
                 }
                 i += 1;
@@ -603,19 +638,70 @@ fn main() -> ExitCode {
                 enable_cuda: vram_mb > 0,
                 try_mlock: false,
             };
-            let tokens: Vec<u32> = (0..n_tokens).map(|t| (t % 32) as u32).collect();
-            let eps_sweep = [0.0f32, 0.01, 0.05, 0.10];
-            match run_phase2_pareto_bench(path, cfg, &tokens, batch_k, &eps_sweep, 4) {
-                Ok(points) => {
-                    println!("{}", BenchPoint::CSV_HEADER);
-                    for p in &points {
-                        println!("{}", p.to_csv_row());
+            let tokens: Vec<u32> =
+                explicit_tokens.unwrap_or_else(|| (0..n_tokens).map(|t| (t % 32) as u32).collect());
+            if spec_decode {
+                let max_seq = tokens.len() + max_new + 32;
+                let mut engine = match MoeForwardEngine::open(path, cfg, max_seq) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        eprintln!("ERROR opening {path}: {err}");
+                        return ExitCode::FAILURE;
                     }
-                    ExitCode::SUCCESS
+                };
+                let mut draft = moelith_spec::NgramDraftModel::new(engine.manifest().vocab_size);
+                let scfg = moelith_spec::SpecDecodeConfig {
+                    min_depth: 2,
+                    max_depth: batch_k.max(2),
+                    cache_bias_eps: eps_sweep.first().copied().unwrap_or(0.0),
+                    ..Default::default()
+                };
+                let t0 = std::time::Instant::now();
+                match moelith_spec::SpeculativeDecoder::generate(
+                    &mut engine,
+                    &mut draft,
+                    &tokens,
+                    max_new,
+                    scfg,
+                ) {
+                    Ok(res) => {
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let tok_s =
+                            (res.generated_tokens.len() as f64) / (elapsed_ms / 1000.0).max(1e-9);
+                        let st = engine.vtm_stats();
+                        println!(
+                            "SPEC_DECODE generated={} passes={} k_eff={:.3} io_reduction={:.3} elapsed_ms={:.2} tok_s={:.3} nvme_reads={} nvme_bytes={} ram_evictions={} io_backend={:?}",
+                            res.generated_tokens.len(),
+                            res.verify_passes,
+                            res.mean_tokens_per_pass(),
+                            res.io_reduction_factor(),
+                            elapsed_ms,
+                            tok_s,
+                            st.nvme_reads,
+                            st.nvme_bytes,
+                            st.ram_evictions,
+                            st.io_backend
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("ERROR spec-decode {path}: {err}");
+                        ExitCode::FAILURE
+                    }
                 }
-                Err(err) => {
-                    eprintln!("ERROR benchmarking {path}: {err}");
-                    ExitCode::FAILURE
+            } else {
+                match run_phase2_pareto_bench(path, cfg, &tokens, batch_k, &eps_sweep, 4) {
+                    Ok(points) => {
+                        println!("{}", BenchPoint::CSV_HEADER);
+                        for p in &points {
+                            println!("{}", p.to_csv_row());
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("ERROR benchmarking {path}: {err}");
+                        ExitCode::FAILURE
+                    }
                 }
             }
         }

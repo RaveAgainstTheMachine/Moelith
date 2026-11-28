@@ -271,3 +271,128 @@ fn vtm_detects_nvme_checksum_corruption() {
         ids[0]
     );
 }
+
+#[test]
+fn vtm_batched_prefetch_eviction_pin_shrink_and_batch_corruption() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rfc0002_batched_prefetch");
+    std::fs::create_dir_all(&dir).expect("create tmpdir");
+    let mlt_path = dir.join("batched_prefetch.mlt");
+
+    let (ids, payloads, _digests) = write_test_mlt(&mlt_path, 8);
+
+    let mut engine = VtmEngine::open(
+        &mlt_path,
+        VtmConfig {
+            budgets: TierBudgets {
+                vram_bytes: 0,
+                ram_bytes: 4 * SLOT_BYTES,
+            },
+            slot_bytes: None,
+            verify_checksums: true,
+            enable_cuda: false,
+            try_mlock: false,
+        },
+    )
+    .expect("open VtmEngine");
+
+    // Load 4 tiles in one batched io_uring submission and verify exact byte parity.
+    let loaded = engine
+        .prefetch_batch_to_ram(&ids[0..4])
+        .expect("batched prefetch of 4 tiles");
+    assert_eq!(loaded, 4);
+    for idx in 0..4 {
+        assert_eq!(
+            engine.load_to_ram(ids[idx]).expect("hit"),
+            payloads[idx].as_slice()
+        );
+    }
+
+    // Pin 2 tiles so only 2 slots remain evictable, then request 4 cold tiles:
+    // batch must shrink to 2 tiles without error and keep pinned tiles resident.
+    engine.pin(ids[0]).expect("pin 0");
+    engine.pin(ids[1]).expect("pin 1");
+    let loaded_partial = engine
+        .prefetch_batch_to_ram(&ids[4..8])
+        .expect("partial batched prefetch under pin pressure");
+    assert_eq!(loaded_partial, 2);
+    assert_eq!(engine.residency(ids[0]), ResidencyState::ResidentRam);
+    assert_eq!(engine.residency(ids[1]), ResidencyState::ResidentRam);
+    assert_eq!(
+        engine.load_to_ram(ids[4]).expect("hit 4"),
+        payloads[4].as_slice()
+    );
+    assert_eq!(
+        engine.load_to_ram(ids[5]).expect("hit 5"),
+        payloads[5].as_slice()
+    );
+    engine.unpin(ids[0]).expect("unpin 0");
+    engine.unpin(ids[1]).expect("unpin 1");
+}
+
+#[test]
+fn vtm_prefetch_batch_detects_checksum_corruption_in_third_tile() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rfc0002_batch_corruption");
+    std::fs::create_dir_all(&dir).expect("create tmpdir");
+    let mlt_path = dir.join("batch_corrupt.mlt");
+
+    let (ids, _payloads, _digests) = write_test_mlt(&mlt_path, 4);
+
+    let probe = VtmEngine::open(
+        &mlt_path,
+        VtmConfig {
+            budgets: TierBudgets {
+                vram_bytes: 0,
+                ram_bytes: 4 * SLOT_BYTES,
+            },
+            slot_bytes: None,
+            verify_checksums: true,
+            enable_cuda: false,
+            try_mlock: false,
+        },
+    )
+    .expect("open probe engine");
+    let tile2_entry = probe.index().tiles[2];
+    drop(probe);
+
+    // Flip 1 byte in the 3rd tile's payload on disk.
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&mlt_path)
+            .expect("open batch_corrupt.mlt");
+        let flip_pos = tile2_entry.file_offset + 77;
+        let mut byte = [0u8; 1];
+        f.seek(SeekFrom::Start(flip_pos)).expect("seek");
+        f.read_exact(&mut byte).expect("read");
+        byte[0] ^= 0x3C;
+        f.seek(SeekFrom::Start(flip_pos)).expect("seek");
+        f.write_all(&byte).expect("write");
+        f.flush().expect("flush");
+    }
+
+    let mut engine = VtmEngine::open(
+        &mlt_path,
+        VtmConfig {
+            budgets: TierBudgets {
+                vram_bytes: 0,
+                ram_bytes: 4 * SLOT_BYTES,
+            },
+            slot_bytes: None,
+            verify_checksums: true,
+            enable_cuda: false,
+            try_mlock: false,
+        },
+    )
+    .expect("open corrupted mlt in VtmEngine");
+
+    let err = engine
+        .prefetch_batch_to_ram(&ids[0..4])
+        .expect_err("corrupted 3rd tile in 4-tile batch must fail checksum verification");
+    assert!(
+        matches!(err, MoelithError::ChecksumMismatch { tile } if tile == ids[2]),
+        "expected ChecksumMismatch for {:?}, got {err:?}",
+        ids[2]
+    );
+    assert_eq!(engine.residency(ids[2]), ResidencyState::ColdOnDisk);
+}

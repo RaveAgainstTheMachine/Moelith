@@ -209,14 +209,32 @@ impl VtmEngine {
                     self.page_table.state(*id) == ResidencyState::ResidentVram
                         && self.page_table.pin_count(*id) == 0
                 })
-                .min_by_key(|id| (self.sketch.estimate(*id), self.page_table.hits(*id))),
+                .min_by_key(|id| {
+                    (
+                        self.sketch.estimate(*id),
+                        self.page_table.hits(*id),
+                        id.layer_id,
+                        id.expert_id,
+                        id.slice_kind,
+                    )
+                }),
             // Any unpinned RAM buffer (including staging copies of VRAM-resident tiles) can be reclaimed.
+            // Prefer evicting expert tiles (`Base`) before shared layer/global weights (`Dense`).
             MemoryTier::Ram => self
                 .ram_tiles
                 .keys()
                 .copied()
                 .filter(|id| self.page_table.pin_count(*id) == 0)
-                .min_by_key(|id| (self.sketch.estimate(*id), self.page_table.hits(*id))),
+                .min_by_key(|id| {
+                    (
+                        u8::from(id.slice_kind == moelith_core::SliceKind::Dense as u8),
+                        self.sketch.estimate(*id),
+                        self.page_table.hits(*id),
+                        id.layer_id,
+                        id.expert_id,
+                        id.slice_kind,
+                    )
+                }),
             MemoryTier::Nvme | MemoryTier::Mesh => None,
         }
     }
@@ -339,7 +357,10 @@ impl VtmEngine {
     }
 
     /// Deduplicates `tiles` and loads all cold tiles into Tier-1 RAM in a single batched `io_uring` submission.
+    #[allow(clippy::too_many_lines)]
     pub fn prefetch_batch_to_ram(&mut self, tiles: &[TileId]) -> Result<usize> {
+        const MAX_IO_URING_BATCH: usize = 64;
+
         let mut seen = HashSet::with_capacity(tiles.len());
         let mut cold_entries = Vec::new();
         for &tile in tiles {
@@ -361,36 +382,107 @@ impl VtmEngine {
             return Ok(0);
         }
 
+        // Preserve tiles from this same batch that are already resident in RAM, pinned tiles,
+        // and dense/global layer tiles so an expert prefetch burst never evicts dense weights.
+        let protected_bytes: usize = self
+            .ram_tiles
+            .iter()
+            .filter(|(tid, _)| {
+                seen.contains(tid)
+                    || self.page_table.pin_count(**tid) > 0
+                    || tid.slice_kind == moelith_core::SliceKind::Dense as u8
+            })
+            .map(|(_, buf)| buf.len())
+            .sum();
+        let batch_budget_bytes = self.ram_budget_bytes.saturating_sub(protected_bytes);
+        if batch_budget_bytes == 0 {
+            return Ok(0);
+        }
+
         let mut loaded = 0usize;
-        for entry in cold_entries {
-            let tid = entry.tile_id();
-            let padded = entry.padded_len as usize;
-            if self.ensure_ram_capacity(padded).is_err() {
+        let mut cursor = 0usize;
+        while cursor < cold_entries.len() {
+            let mut planned = Vec::new();
+            let mut planned_bytes = 0usize;
+            let mut budget_limited = false;
+            while cursor + planned.len() < cold_entries.len() && planned.len() < MAX_IO_URING_BATCH
+            {
+                let entry = cold_entries[cursor + planned.len()];
+                let padded = entry.padded_len as usize;
+                if padded > batch_budget_bytes
+                    || planned_bytes.saturating_add(padded) > batch_budget_bytes
+                {
+                    budget_limited = true;
+                    break;
+                }
+                planned.push(entry);
+                planned_bytes = planned_bytes.saturating_add(padded);
+            }
+
+            if planned.is_empty() {
                 break;
             }
-            let mut buf = AlignedBuffer::new(padded, self.try_mlock)?;
-            let req = TileReadRequest {
-                tile: tid,
-                file_offset: entry.file_offset,
-                byte_len: entry.byte_len,
-                padded_len: entry.padded_len,
-                expected_sha256: if self.verify_checksums {
-                    Some(entry.sha256)
-                } else {
-                    None
-                },
-            };
-            self.reader.read_tile(&req, &mut buf)?;
-            self.ram_used_bytes += buf.len();
-            self.ram_tiles.insert(tid, buf);
-            if self.page_table.state(tid) != ResidencyState::ResidentVram {
-                self.page_table
-                    .insert_resident(tid, MemoryTier::Ram, entry.byte_len as usize);
+
+            // Temporarily pin already-resident tiles from this batch so reserving capacity
+            // never evicts an imminent hit, then shrink if pinned tiles cap available space.
+            let mut temp_pinned = Vec::new();
+            for &tid in &seen {
+                if self.ram_tiles.contains_key(&tid) && self.page_table.pin(tid).is_ok() {
+                    temp_pinned.push(tid);
+                }
             }
-            self.stats.nvme_reads += 1;
-            self.stats.nvme_bytes += entry.padded_len;
-            self.emit_trace(tid, MemoryTier::Nvme, entry.padded_len, false);
-            loaded += 1;
+            while !planned.is_empty() && self.ensure_ram_capacity(planned_bytes).is_err() {
+                budget_limited = true;
+                if let Some(popped) = planned.pop() {
+                    planned_bytes = planned_bytes.saturating_sub(popped.padded_len as usize);
+                }
+            }
+            for tid in temp_pinned {
+                let _ = self.page_table.unpin(tid);
+            }
+            if planned.is_empty() {
+                break;
+            }
+
+            let mut requests = Vec::with_capacity(planned.len());
+            let mut buffers = Vec::with_capacity(planned.len());
+            for entry in &planned {
+                let tid = entry.tile_id();
+                let padded = entry.padded_len as usize;
+                buffers.push(AlignedBuffer::new(padded, self.try_mlock)?);
+                requests.push(TileReadRequest {
+                    tile: tid,
+                    file_offset: entry.file_offset,
+                    byte_len: entry.byte_len,
+                    padded_len: entry.padded_len,
+                    expected_sha256: if self.verify_checksums {
+                        Some(entry.sha256)
+                    } else {
+                        None
+                    },
+                });
+            }
+
+            let outcomes = self.reader.read_batch(&requests, &mut buffers)?;
+            for ((entry, buf), outcome) in planned.iter().zip(buffers).zip(outcomes) {
+                outcome?;
+                let tid = entry.tile_id();
+                self.ram_used_bytes += buf.len();
+                self.ram_tiles.insert(tid, buf);
+                if self.page_table.state(tid) != ResidencyState::ResidentVram {
+                    self.page_table
+                        .insert_resident(tid, MemoryTier::Ram, entry.byte_len as usize);
+                }
+                self.stats.nvme_reads += 1;
+                self.stats.nvme_bytes += entry.padded_len;
+                self.emit_trace(tid, MemoryTier::Nvme, entry.padded_len, false);
+                loaded += 1;
+            }
+
+            cursor += planned.len();
+            if budget_limited {
+                break;
+            }
         }
         Ok(loaded)
     }
