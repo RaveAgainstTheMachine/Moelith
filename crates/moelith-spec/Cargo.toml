@@ -4,5 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+moelith-core = { path = "../moelith-core" }
+moelith-format = { path = "../moelith-format" }
+moelith-kernels = { path = "../moelith-kernels" }
+moelith-kv = { path = "../moelith-kv" }
+moelith-router = { path = "../moelith-router" }
+moelith-vtm = { path = "../moelith-vtm" }
+serde_json = "1"
+
 [lints]
 workspace = true

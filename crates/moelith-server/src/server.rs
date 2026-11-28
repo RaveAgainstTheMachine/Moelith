@@ -20,13 +20,28 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use moelith_core::{MoelithError, Result, VERSION};
 use moelith_format::MltManifest;
 use moelith_kernels::cpu_rms_norm_f32;
+use moelith_spec::{MoeForwardEngine, argmax_token};
 use moelith_vtm::{TierBudgets, VtmConfig, VtmEngine};
 use serde::{Deserialize, Serialize};
+
+enum LoadedRuntime {
+    FullMoe(Box<MoeForwardEngine>),
+    TileOnly(Box<VtmEngine>),
+}
+
+impl LoadedRuntime {
+    const fn vtm_stats(&self) -> moelith_vtm::VtmStats {
+        match self {
+            Self::FullMoe(e) => e.vtm_stats(),
+            Self::TileOnly(v) => v.stats(),
+        }
+    }
+}
 
 struct LoadedModel {
     id: String,
     arch: String,
-    engine: VtmEngine,
+    runtime: LoadedRuntime,
 }
 
 /// Shared runtime state owned by [`MoelithServer`].
@@ -73,20 +88,28 @@ impl DaemonState {
             enable_cuda: vram_budget_bytes > 0,
             try_mlock: false,
         };
-        let engine = VtmEngine::open(path.as_ref(), cfg)?;
-        let manifest: Option<MltManifest> =
-            serde_json::from_str(&engine.index().manifest_json).ok();
-        let arch = manifest
-            .as_ref()
-            .map_or_else(|| "unknown".to_owned(), |m| m.arch.clone());
         let id = path
             .as_ref()
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("moelith-model")
             .to_owned();
-        let stats = engine.stats();
-        let tiles = engine.index().tiles.len();
+        let (runtime, arch, tiles) =
+            if let Ok(moe) = MoeForwardEngine::open(path.as_ref(), cfg, 1024) {
+                let arch = moe.manifest().arch.clone();
+                let tiles = moe.manifest().tiles.len();
+                (LoadedRuntime::FullMoe(Box::new(moe)), arch, tiles)
+            } else {
+                let engine = VtmEngine::open(path.as_ref(), cfg)?;
+                let manifest: Option<MltManifest> =
+                    serde_json::from_str(&engine.index().manifest_json).ok();
+                let arch = manifest
+                    .as_ref()
+                    .map_or_else(|| "unknown".to_owned(), |m| m.arch.clone());
+                let tiles = engine.index().tiles.len();
+                (LoadedRuntime::TileOnly(Box::new(engine)), arch, tiles)
+            };
+        let stats = runtime.vtm_stats();
 
         let resp = LoadResponse {
             loaded: true,
@@ -101,7 +124,7 @@ impl DaemonState {
             .model
             .lock()
             .map_err(|_| MoelithError::Io(std::io::Error::other("state mutex poisoned")))?;
-        *guard = Some(LoadedModel { id, arch, engine });
+        *guard = Some(LoadedModel { id, arch, runtime });
         Ok(resp)
     }
 
@@ -363,7 +386,7 @@ fn handle_metrics(stream: &mut TcpStream, state: &DaemonState) -> Result<()> {
     if let Ok(guard) = state.model.lock()
         && let Some(m) = guard.as_ref()
     {
-        let s = m.engine.stats();
+        let s = m.runtime.vtm_stats();
         let _ = writeln!(out, "moelith_model_loaded 1");
         let _ = writeln!(out, "moelith_vtm_nvme_reads_total {}", s.nvme_reads);
         let _ = writeln!(out, "moelith_vtm_nvme_bytes_total {}", s.nvme_bytes);
@@ -519,47 +542,61 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &DaemonState, body: &[
             );
         };
 
-        // Exercise real VTM tile paging + C11 RMSNorm kernel on the loaded `.mlt` tiles.
-        let tile_ids: Vec<_> = loaded
-            .engine
-            .index()
-            .tiles
-            .iter()
-            .take(4)
-            .map(moelith_format::TileEntry::tile_id)
-            .collect();
-        let mut checksum_acc = 0.0f32;
-        for &tid in &tile_ids {
-            let bytes = loaded.engine.load_to_ram(tid)?;
-            let sample_len = bytes.len().clamp(1, 64);
-            let x: Vec<f32> = bytes[..sample_len]
-                .iter()
-                .map(|&b| f32::from(b) / 255.0)
-                .collect();
-            let w = vec![1.0f32; sample_len];
-            let mut norm_out = vec![0.0f32; sample_len];
-            cpu_rms_norm_f32(&x, &w, 1e-6, &mut norm_out)?;
-            checksum_acc += norm_out[0];
-        }
-
         let prompt_len = req.messages.iter().map(|m| m.content.len()).sum::<usize>();
         let max_tok = req.max_tokens.clamp(1, 16);
-        let mut toks = Vec::with_capacity(max_tok);
-        let summary = format!(
-            "moelith[{arch}:tiles={tiles}:prompt={prompt_len}:norm={checksum_acc:.3}]",
-            arch = loaded.arch,
-            tiles = tile_ids.len()
-        );
-        for (idx, word) in summary.split(':').enumerate() {
-            if idx >= max_tok {
-                break;
+        let toks = match &mut loaded.runtime {
+            LoadedRuntime::FullMoe(moe) => {
+                moe.reset_kv();
+                let vocab = moe.manifest().vocab_size.max(1);
+                let mut cur_tok = (prompt_len as u32) % vocab;
+                let mut generated = Vec::with_capacity(max_tok);
+                for pos in 0..max_tok {
+                    let logits = moe.forward_token(cur_tok, pos, 0.0)?;
+                    cur_tok = argmax_token(logits).unwrap_or(0);
+                    generated.push(format!("tok_{cur_tok} "));
+                }
+                generated
             }
-            toks.push(if idx == 0 {
-                word.to_owned()
-            } else {
-                format!(":{word}")
-            });
-        }
+            LoadedRuntime::TileOnly(engine) => {
+                let tile_ids: Vec<_> = engine
+                    .index()
+                    .tiles
+                    .iter()
+                    .take(4)
+                    .map(moelith_format::TileEntry::tile_id)
+                    .collect();
+                let mut checksum_acc = 0.0f32;
+                for &tid in &tile_ids {
+                    let bytes = engine.load_to_ram(tid)?;
+                    let sample_len = bytes.len().clamp(1, 64);
+                    let x: Vec<f32> = bytes[..sample_len]
+                        .iter()
+                        .map(|&b| f32::from(b) / 255.0)
+                        .collect();
+                    let w = vec![1.0f32; sample_len];
+                    let mut norm_out = vec![0.0f32; sample_len];
+                    cpu_rms_norm_f32(&x, &w, 1e-6, &mut norm_out)?;
+                    checksum_acc += norm_out[0];
+                }
+                let summary = format!(
+                    "moelith[{arch}:tiles={tiles}:prompt={prompt_len}:norm={checksum_acc:.3}]",
+                    arch = loaded.arch,
+                    tiles = tile_ids.len()
+                );
+                summary
+                    .split(':')
+                    .take(max_tok)
+                    .enumerate()
+                    .map(|(idx, word)| {
+                        if idx == 0 {
+                            word.to_owned()
+                        } else {
+                            format!(":{word}")
+                        }
+                    })
+                    .collect()
+            }
+        };
         let mid = if req.model.is_empty() {
             loaded.id.clone()
         } else {

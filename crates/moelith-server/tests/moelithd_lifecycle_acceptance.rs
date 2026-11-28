@@ -222,6 +222,7 @@ fn write_real_temp_mlt() -> PathBuf {
         layer_count: 1,
         expert_count: 2,
         tiles: Vec::new(),
+        ..MltManifest::default()
     };
     let manifest_json = serde_json::to_string(&manifest).expect("serialize manifest");
 

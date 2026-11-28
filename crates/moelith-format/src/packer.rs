@@ -38,14 +38,40 @@ pub struct PackSummary {
 }
 
 /// JSON manifest embedded in RFC-0001 `.mlt` containers.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MltManifest {
     pub arch: String,
     pub source_format: String,
     pub gguf_version: u32,
     pub layer_count: u16,
     pub expert_count: u16,
+    #[serde(default)]
+    pub expert_used_count: u16,
+    #[serde(default)]
+    pub hidden_size: u32,
+    #[serde(default)]
+    pub head_count: u32,
+    #[serde(default)]
+    pub head_count_kv: u32,
+    #[serde(default)]
+    pub head_dim: u32,
+    #[serde(default)]
+    pub expert_ffn_dim: u32,
+    #[serde(default)]
+    pub vocab_size: u32,
+    #[serde(default = "default_rope_freq_base")]
+    pub rope_freq_base: f32,
+    #[serde(default = "default_rms_norm_eps")]
+    pub rms_norm_eps: f32,
     pub tiles: Vec<ManifestTile>,
+}
+
+const fn default_rope_freq_base() -> f32 {
+    10_000.0
+}
+
+const fn default_rms_norm_eps() -> f32 {
+    1e-6
 }
 
 /// Per-tile sub-tensor layout recorded in the JSON manifest.
@@ -196,6 +222,7 @@ fn classify_tensor(
     });
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_manifest(
     gguf: &GgufFile,
     grouped: &BTreeMap<TileSortKey, Vec<PlannedSlice>>,
@@ -252,12 +279,69 @@ fn build_manifest(
         });
     }
 
+    let arch = gguf.architecture().to_owned();
+    let get_u64 = |suffix: &str| -> u64 {
+        gguf.metadata
+            .get(&format!("{arch}.{suffix}"))
+            .and_then(crate::gguf::GgufValue::as_u64)
+            .unwrap_or(0)
+    };
+    let get_f32 = |suffix: &str, default_val: f32| -> f32 {
+        match gguf.metadata.get(&format!("{arch}.{suffix}")) {
+            Some(crate::gguf::GgufValue::F32(v)) => *v,
+            Some(crate::gguf::GgufValue::F64(v)) => *v as f32,
+            _ => default_val,
+        }
+    };
+
+    let hidden_size = get_u64("embedding_length") as u32;
+    let head_count = get_u64("attention.head_count") as u32;
+    let head_count_kv = {
+        let kv = get_u64("attention.head_count_kv") as u32;
+        if kv == 0 { head_count } else { kv }
+    };
+    let head_dim = {
+        let kd = get_u64("attention.key_length") as u32;
+        if kd == 0 && head_count > 0 {
+            hidden_size / head_count
+        } else {
+            kd
+        }
+    };
+    let expert_used_count = get_u64("expert_used_count") as u16;
+    let expert_ffn_dim = {
+        let efd = get_u64("expert_feed_forward_length") as u32;
+        if efd == 0 {
+            get_u64("feed_forward_length") as u32
+        } else {
+            efd
+        }
+    };
+    let vocab_size = gguf
+        .tensors
+        .iter()
+        .find(|t| t.name == "token_embd.weight")
+        .and_then(|t| t.dims.get(1).copied())
+        .unwrap_or(0) as u32;
+
+    let rope_freq_base = get_f32("rope.freq_base", default_rope_freq_base());
+    let rms_norm_eps = get_f32("attention.layer_norm_rms_epsilon", default_rms_norm_eps());
+
     let manifest = MltManifest {
-        arch: gguf.architecture().to_owned(),
+        arch,
         source_format: "gguf".to_owned(),
         gguf_version: gguf.version,
         layer_count: if has_layers { max_layer + 1 } else { 0 },
         expert_count: if has_experts { max_expert + 1 } else { 0 },
+        expert_used_count,
+        hidden_size,
+        head_count,
+        head_count_kv,
+        head_dim,
+        expert_ffn_dim,
+        vocab_size,
+        rope_freq_base,
+        rms_norm_eps,
         tiles: manifest_tiles,
     };
     Ok((manifest, expert_tiles, dense_tiles))

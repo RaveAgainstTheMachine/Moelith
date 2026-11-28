@@ -164,6 +164,7 @@ dependencies = [
  "moelith-core",
  "moelith-format",
  "moelith-kernels",
+ "moelith-spec",
  "moelith-vtm",
  "serde",
  "serde_json",
@@ -172,6 +173,15 @@ dependencies = [
 [[package]]
 name = "moelith-spec"
 version = "0.0.1"
+dependencies = [
+ "moelith-core",
+ "moelith-format",
+ "moelith-kernels",
+ "moelith-kv",
+ "moelith-router",
+ "moelith-vtm",
+ "serde_json",
+]
 
 [[package]]
 name = "moelith-vtm"

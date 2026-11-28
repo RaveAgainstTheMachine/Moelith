@@ -1,4 +1,9 @@
-//! Expert-coalesced speculative tree verification & adaptive speculation depth controller.
+//! Expert-coalesced speculative tree verification, adaptive speculation depth controller,
+//! and Phase 1 single-token `MoE` forward engine.
+
+pub mod forward;
+
+pub use forward::{MoeForwardEngine, argmax_token};
 
 /// Dynamically bounds speculative draft depth `K` so cold-expert fetches never explode `PCIe`/`NVMe`.
 #[derive(Debug, Clone, Copy)]

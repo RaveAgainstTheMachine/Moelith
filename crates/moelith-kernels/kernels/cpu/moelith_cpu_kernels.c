@@ -280,3 +280,135 @@ int32_t moelith_cpu_gqa_attention_f32(
     }
     return 0;
 }
+
+static inline float bf16_to_f32(uint16_t b) {
+    uint32_t bits = ((uint32_t)b) << 16;
+    float out;
+    __builtin_memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+int32_t moelith_cpu_gemv_f16(
+    const uint16_t *weights,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    if (!weights || !x || !out || rows == 0 || cols == 0) {
+        return 1;
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        const uint16_t *row = weights + r * cols;
+        double acc = 0.0;
+        for (size_t c = 0; c < cols; ++c) {
+            acc += (double)fp16_to_f32(row[c]) * (double)x[c];
+        }
+        out[r] = (float)acc;
+    }
+    return 0;
+}
+
+int32_t moelith_cpu_gemv_bf16(
+    const uint16_t *weights,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    if (!weights || !x || !out || rows == 0 || cols == 0) {
+        return 1;
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        const uint16_t *row = weights + r * cols;
+        double acc = 0.0;
+        for (size_t c = 0; c < cols; ++c) {
+            acc += (double)bf16_to_f32(row[c]) * (double)x[c];
+        }
+        out[r] = (float)acc;
+    }
+    return 0;
+}
+
+/* Exact GGML Q4_0 block (18 bytes per 32 elements: fp16 d + 16 packed nibbles). */
+int32_t moelith_cpu_dequant_q4_0_gemv(
+    const uint8_t *blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    if (!blocks || !x || !out || rows == 0 || cols == 0 || (cols % 32u) != 0) {
+        return 1;
+    }
+    size_t bpr = cols / 32u;
+    size_t row_stride = bpr * 18u;
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t *row_ptr = blocks + r * row_stride;
+        double acc = 0.0;
+        for (size_t b = 0; b < bpr; ++b) {
+            const uint8_t *blk = row_ptr + b * 18u;
+            uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+            double d = (double)fp16_to_f32(d_bits);
+            const uint8_t *qs = blk + 2u;
+            const float *xb = x + b * 32u;
+            double block_dot = 0.0;
+            for (size_t j = 0; j < 16u; ++j) {
+                int v0 = (int)(qs[j] & 0x0Fu) - 8;
+                int v1 = (int)(qs[j] >> 4) - 8;
+                block_dot += (double)v0 * (double)xb[j] + (double)v1 * (double)xb[j + 16u];
+            }
+            acc += d * block_dot;
+        }
+        out[r] = (float)acc;
+    }
+    return 0;
+}
+
+/* Exact GGML Q6_K super-block (210 bytes per 256 elements: ql[128], qh[64], scales[16], fp16 d). */
+int32_t moelith_cpu_dequant_q6_k_gemv(
+    const uint8_t *blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    if (!blocks || !x || !out || rows == 0 || cols == 0 || (cols % 256u) != 0) {
+        return 1;
+    }
+    size_t bpr = cols / 256u;
+    size_t row_stride = bpr * 210u;
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t *row_ptr = blocks + r * row_stride;
+        double acc = 0.0;
+        for (size_t b = 0; b < bpr; ++b) {
+            const uint8_t *blk = row_ptr + b * 210u;
+            const uint8_t *ql = blk;
+            const uint8_t *qh = blk + 128u;
+            const int8_t *sc = (const int8_t *)(blk + 192u);
+            uint16_t d_bits = (uint16_t)blk[208] | ((uint16_t)blk[209] << 8);
+            double d = (double)fp16_to_f32(d_bits);
+            const float *xb = x + b * 256u;
+
+            for (size_t n = 0; n < 256u; n += 128u) {
+                const uint8_t *ql_n = ql + (n / 2u);
+                const uint8_t *qh_n = qh + (n / 4u);
+                const int8_t *sc_n = sc + (n / 16u);
+                const float *xn = xb + n;
+                for (size_t l = 0; l < 32u; ++l) {
+                    size_t is = l / 16u;
+                    int q1 = (int)((ql_n[l] & 0x0Fu) | (((qh_n[l] >> 0) & 3u) << 4)) - 32;
+                    int q2 = (int)((ql_n[l + 32u] & 0x0Fu) | (((qh_n[l] >> 2) & 3u) << 4)) - 32;
+                    int q3 = (int)((ql_n[l] >> 4) | (((qh_n[l] >> 4) & 3u) << 4)) - 32;
+                    int q4 = (int)((ql_n[l + 32u] >> 4) | (((qh_n[l] >> 6) & 3u) << 4)) - 32;
+                    acc += d * (double)sc_n[is + 0] * (double)q1 * (double)xn[l + 0];
+                    acc += d * (double)sc_n[is + 2] * (double)q2 * (double)xn[l + 32u];
+                    acc += d * (double)sc_n[is + 4] * (double)q3 * (double)xn[l + 64u];
+                    acc += d * (double)sc_n[is + 6] * (double)q4 * (double)xn[l + 96u];
+                }
+            }
+        }
+        out[r] = (float)acc;
+    }
+    return 0;
+}

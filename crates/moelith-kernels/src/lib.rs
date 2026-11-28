@@ -59,6 +59,34 @@ unsafe extern "C" {
         seq_len: usize,
         head_dim: usize,
     ) -> i32;
+    fn moelith_cpu_gemv_f16(
+        weights: *const u16,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
+    fn moelith_cpu_gemv_bf16(
+        weights: *const u16,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
+    fn moelith_cpu_dequant_q4_0_gemv(
+        blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
+    fn moelith_cpu_dequant_q6_k_gemv(
+        blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
 }
 
 #[cfg(moelith_has_cuda)]
@@ -529,6 +557,242 @@ pub fn cuda_dequant_q4_k_gemv(
         Err(MoelithError::Unsupported(
             "CUDA kernels not compiled".into(),
         ))
+    }
+}
+
+/// Numerically stable in-place softmax over `logits`.
+pub fn softmax_inplace_f32(logits: &mut [f32]) {
+    if logits.is_empty() {
+        return;
+    }
+    let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f64;
+    for v in logits.iter_mut() {
+        let e = f64::from(*v - max_v).exp();
+        *v = e as f32;
+        sum += e;
+    }
+    if sum > 0.0 {
+        let inv = 1.0 / sum;
+        for v in logits.iter_mut() {
+            *v = (f64::from(*v) * inv) as f32;
+        }
+    }
+}
+
+/// Unified quantized/dense GEMV dispatcher supporting `F32` (0), `F16` (1), `Q4_0` (2),
+/// `Q8_0` (8), `Q4_K` (12), `Q6_K` (14), and `BF16` (30).
+pub fn gemv_ggml_bytes(
+    ggml_type: u32,
+    weights: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    match ggml_type {
+        0 => {
+            if weights.len() < rows * cols * 4 {
+                return Err(MoelithError::InvalidArg("F32 weights too short".into()));
+            }
+            let f32_buf: Vec<f32> = weights[..rows * cols * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            cpu_gemv_f32(&f32_buf, x, out, rows, cols)
+        }
+        1 => {
+            if weights.len() < rows * cols * 2 {
+                return Err(MoelithError::InvalidArg("F16 weights too short".into()));
+            }
+            let u16_buf: Vec<u16> = weights[..rows * cols * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            // SAFETY: Buffer lengths verified above.
+            let rc = unsafe {
+                moelith_cpu_gemv_f16(u16_buf.as_ptr(), x.as_ptr(), out.as_mut_ptr(), rows, cols)
+            };
+            if rc != 0 {
+                return Err(MoelithError::InvalidArg(format!("cpu_gemv_f16 rc={rc}")));
+            }
+            Ok(())
+        }
+        2 => {
+            if !cols.is_multiple_of(32) || weights.len() < rows * (cols / 32) * 18 {
+                return Err(MoelithError::InvalidArg("Q4_0 buffer mismatch".into()));
+            }
+            // SAFETY: Bounds verified above.
+            let rc = unsafe {
+                moelith_cpu_dequant_q4_0_gemv(
+                    weights.as_ptr(),
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    rows,
+                    cols,
+                )
+            };
+            if rc != 0 {
+                return Err(MoelithError::InvalidArg(format!("cpu_q4_0 rc={rc}")));
+            }
+            Ok(())
+        }
+        8 => cpu_dequant_q8_0_gemv(weights, x, out, rows, cols),
+        12 => cpu_dequant_q4_k_gemv(weights, x, out, rows, cols),
+        14 => {
+            if !cols.is_multiple_of(256) || weights.len() < rows * (cols / 256) * 210 {
+                return Err(MoelithError::InvalidArg("Q6_K buffer mismatch".into()));
+            }
+            // SAFETY: Bounds verified above.
+            let rc = unsafe {
+                moelith_cpu_dequant_q6_k_gemv(
+                    weights.as_ptr(),
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    rows,
+                    cols,
+                )
+            };
+            if rc != 0 {
+                return Err(MoelithError::InvalidArg(format!("cpu_q6_k rc={rc}")));
+            }
+            Ok(())
+        }
+        30 => {
+            if weights.len() < rows * cols * 2 {
+                return Err(MoelithError::InvalidArg("BF16 weights too short".into()));
+            }
+            let u16_buf: Vec<u16> = weights[..rows * cols * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            // SAFETY: Buffer lengths verified above.
+            let rc = unsafe {
+                moelith_cpu_gemv_bf16(u16_buf.as_ptr(), x.as_ptr(), out.as_mut_ptr(), rows, cols)
+            };
+            if rc != 0 {
+                return Err(MoelithError::InvalidArg(format!("cpu_gemv_bf16 rc={rc}")));
+            }
+            Ok(())
+        }
+        other => Err(MoelithError::Unsupported(format!(
+            "unsupported ggml_type {other} in gemv_ggml_bytes"
+        ))),
+    }
+}
+
+/// Dequantizes a single embedding row `row_idx` (length `cols`) from `weights` into `out`.
+pub fn dequant_ggml_row(
+    ggml_type: u32,
+    weights: &[u8],
+    row_idx: usize,
+    cols: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    if out.len() != cols || cols == 0 {
+        return Err(MoelithError::InvalidArg(
+            "dequant_row output length mismatch".into(),
+        ));
+    }
+    match ggml_type {
+        0 => {
+            let start = row_idx * cols * 4;
+            let end = start + cols * 4;
+            if end > weights.len() {
+                return Err(MoelithError::InvalidArg("F32 row out of bounds".into()));
+            }
+            for (dst, &chunk) in out.iter_mut().zip(weights[start..end].as_chunks::<4>().0) {
+                *dst = f32::from_le_bytes(chunk);
+            }
+            Ok(())
+        }
+        1 => {
+            let start = row_idx * cols * 2;
+            let end = start + cols * 2;
+            if end > weights.len() {
+                return Err(MoelithError::InvalidArg("F16 row out of bounds".into()));
+            }
+            for (dst, &chunk) in out.iter_mut().zip(weights[start..end].as_chunks::<2>().0) {
+                *dst = fp16_bits_to_f32(u16::from_le_bytes(chunk));
+            }
+            Ok(())
+        }
+        8 => {
+            if !cols.is_multiple_of(32) {
+                return Err(MoelithError::InvalidArg(
+                    "Q8_0 cols must be multiple of 32".into(),
+                ));
+            }
+            let bpr = cols / 32;
+            let start = row_idx * bpr * 34;
+            let end = start + bpr * 34;
+            if end > weights.len() {
+                return Err(MoelithError::InvalidArg("Q8_0 row out of bounds".into()));
+            }
+            for b in 0..bpr {
+                let blk = &weights[start + b * 34..start + (b + 1) * 34];
+                let d = fp16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                for i in 0..32 {
+                    out[b * 32 + i] = d * f32::from(blk[2 + i].cast_signed());
+                }
+            }
+            Ok(())
+        }
+        12 => {
+            if !cols.is_multiple_of(256) {
+                return Err(MoelithError::InvalidArg(
+                    "Q4_K cols must be multiple of 256".into(),
+                ));
+            }
+            let bpr = cols / 256;
+            let start = row_idx * bpr * 144;
+            let end = start + bpr * 144;
+            if end > weights.len() {
+                return Err(MoelithError::InvalidArg("Q4_K row out of bounds".into()));
+            }
+            for b in 0..bpr {
+                let blk = &weights[start + b * 144..start + (b + 1) * 144];
+                let d = fp16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dmin = fp16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let scales = &blk[4..16];
+                let qs = &blk[16..144];
+                for group in 0..4usize {
+                    let (sc1, m1) = get_scale_min_k4(group * 2, scales);
+                    let (sc2, m2) = get_scale_min_k4(group * 2 + 1, scales);
+                    let d1 = d * f32::from(sc1);
+                    let min1 = dmin * f32::from(m1);
+                    let d2 = d * f32::from(sc2);
+                    let min2 = dmin * f32::from(m2);
+                    let q = &qs[group * 32..(group + 1) * 32];
+                    for l in 0..32 {
+                        out[b * 256 + group * 64 + l] = d1 * f32::from(q[l] & 0x0F) - min1;
+                        out[b * 256 + group * 64 + 32 + l] = d2 * f32::from(q[l] >> 4) - min2;
+                    }
+                }
+            }
+            Ok(())
+        }
+        30 => {
+            let start = row_idx * cols * 2;
+            let end = start + cols * 2;
+            if end > weights.len() {
+                return Err(MoelithError::InvalidArg("BF16 row out of bounds".into()));
+            }
+            for (dst, &chunk) in out.iter_mut().zip(weights[start..end].as_chunks::<2>().0) {
+                let bits = u32::from(u16::from_le_bytes(chunk)) << 16;
+                *dst = f32::from_bits(bits);
+            }
+            Ok(())
+        }
+        other => Err(MoelithError::Unsupported(format!(
+            "unsupported ggml_type {other} in dequant_ggml_row"
+        ))),
     }
 }
 
