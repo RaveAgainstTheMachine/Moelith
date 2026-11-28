@@ -1,0 +1,9 @@
+config,vram_budget_mb,engine,decode_median,decode_min,decode_max,prefill_short_median,prefill_long_median,ttft_short_ms,ttft_long_ms,peak_vram_mib,peak_rss_mib,vram_hits,ram_hits,vram_evictions
+"Config A (Full Fit)",24576,"moelith",50.57,49.62,50.72,69.00,36.28,521.8,8104.5,23253,14813,2328929,2075232,0
+"Config A (Full Fit)",24576,"llama.cpp",207.44,205.03,221.88,1784.15,8445.39,0.0,0.0,19417,0,0,0,0
+"Config B (Capped ~12 GiB)",12288,"moelith",50.06,49.04,50.54,68.95,32.28,522.1,9106.4,19954,14813,2299787,2104374,29965
+"Config B (Capped ~12 GiB)",12288,"llama.cpp",78.39,75.77,81.19,267.26,938.29,0.0,0.0,12391,0,0,0,0
+"Config C (Capped ~8 GiB)",8192,"moelith",25.07,24.77,25.20,20.23,21.39,1779.4,13746.0,13879,14817,2093555,2310606,237703
+"Config C (Capped ~8 GiB)",8192,"llama.cpp",51.63,48.13,56.29,184.79,668.00,0.0,0.0,8305,0,0,0,0
+"Config D (Capped ~6 GiB)",6144,"moelith",19.13,19.01,19.19,16.01,17.08,2249.0,17217.7,10931,14817,1916138,2488023,415869
+"Config D (Capped ~6 GiB)",6144,"llama.cpp",42.54,39.51,48.61,155.35,560.72,0.0,0.0,5564,0,0,0,0
