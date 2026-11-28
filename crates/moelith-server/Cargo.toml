@@ -1,0 +1,18 @@
+[package]
+name = "moelith-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "moelith"
+path = "src/main.rs"
+
+[dependencies]
+moelith-core = { path = "../moelith-core" }
+moelith-format = { path = "../moelith-format" }
+
+[lints]
+workspace = true

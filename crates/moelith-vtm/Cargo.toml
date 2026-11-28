@@ -1,0 +1,11 @@
+[package]
+name = "moelith-vtm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+moelith-core = { path = "../moelith-core" }
+
+[lints]
+workspace = true

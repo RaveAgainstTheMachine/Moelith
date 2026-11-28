@@ -1,0 +1,45 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# C / C++ / CUDA / Metal build artifacts
+/build/
+*.o
+*.so
+*.dylib
+*.dll
+*.a
+*.ptx
+*.cubin
+*.metallib
+
+# Model weights, containers, traces & large benchmark artifacts
+*.mlt
+*.mlt.usage
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.trace
+/models/
+/weights/
+
+# Local secrets & environment overrides
+.env
+.env.*
+*.local.toml
+*.local.json
+docs/benchmarks/*.local.*
+
+# Python parity harness caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
