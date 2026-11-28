@@ -5,14 +5,15 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use moelith_core::{MemoryTier, MoelithError, Result, SliceKind, TileId};
-use moelith_format::{ManifestSubTensor, MltManifest};
+use moelith_format::{ManifestSubTensor, MltManifest, read_mlt_probes};
 use moelith_kernels::{
     cpu_gqa_attention_f32, cpu_rms_norm_f32, cpu_rope_f32, cpu_silu_mul_f32, dequant_ggml_row,
-    gemv_ggml_bytes, softmax_inplace_f32,
+    gemm_ggml_bytes, gemv_ggml_bytes, softmax_inplace_f32,
 };
 use moelith_kv::LayerKvCache;
 use moelith_router::{
-    LookaheadRecallStats, ProbeBank, RoutedExpert, select_experts_with_cache_bias,
+    CalibrationConfig, CalibrationSample, LookaheadRecallStats, ProbeBank, RoutedExpert,
+    select_experts_with_cache_bias, train_rank_r_probe,
 };
 use moelith_vtm::{ResidencyState, VirtualTensorPager, VtmConfig, VtmEngine, VtmStats};
 
@@ -102,7 +103,11 @@ pub struct MoeForwardEngine {
 impl MoeForwardEngine {
     /// Opens a `.mlt` model and initializes `VtmEngine`, KV caches, and scratch buffers.
     pub fn open(path: impl AsRef<Path>, vtm_cfg: VtmConfig, max_seq_len: usize) -> Result<Self> {
-        let vtm = VtmEngine::open(path, vtm_cfg)?;
+        let vtm = VtmEngine::open(path.as_ref(), vtm_cfg)?;
+        let probe_bank = match read_mlt_probes(path.as_ref())? {
+            Some(blob) => Some(ProbeBank::from_bytes(&blob)?),
+            None => None,
+        };
         let manifest: MltManifest = serde_json::from_str(&vtm.index().manifest_json)
             .map_err(|e| MoelithError::InvalidFormat(format!("invalid .mlt manifest json: {e}")))?;
 
@@ -143,7 +148,7 @@ impl MoeForwardEngine {
             kv_caches,
             scratch,
             promote_hot_to_vram,
-            probe_bank: None,
+            probe_bank,
             lookahead_stats: LookaheadRecallStats::default(),
         })
     }
@@ -153,8 +158,90 @@ impl MoeForwardEngine {
         self.probe_bank = Some(bank);
     }
 
+    pub const fn has_probe_bank(&self) -> bool {
+        self.probe_bank.is_some()
+    }
+
     pub const fn lookahead_stats(&self) -> LookaheadRecallStats {
         self.lookahead_stats
+    }
+
+    /// Rewinds all layer KV caches to `new_seq_len` (used on speculative draft rejection).
+    pub fn truncate_kv(&mut self, new_seq_len: usize) {
+        for kv in &mut self.kv_caches {
+            kv.truncate(new_seq_len);
+        }
+    }
+
+    /// Runs `tokens` through the model, captures `(h_L, router_logits_{L+delta})` calibration
+    /// pairs, and trains an RFC-0003 [`ProbeBank`] for every requested layer offset in `deltas`.
+    pub fn calibrate_probes(
+        &mut self,
+        tokens: &[u32],
+        deltas: &[u16],
+        cfg: CalibrationConfig,
+    ) -> Result<ProbeBank> {
+        let n_layers = self.manifest.layer_count as usize;
+        let n_exp = self.manifest.expert_count as usize;
+        if n_layers < 2 || n_exp == 0 || tokens.is_empty() {
+            return Err(MoelithError::InvalidArg(
+                "probe calibration requires an MoE model with >= 2 layers and non-empty tokens"
+                    .into(),
+            ));
+        }
+
+        self.reset_kv();
+        let h = self.manifest.hidden_size as usize;
+        let mut hiddens_by_layer: Vec<Vec<Vec<f32>>> =
+            vec![Vec::with_capacity(tokens.len()); n_layers];
+        let mut router_by_layer: Vec<Vec<Vec<f32>>> =
+            vec![Vec::with_capacity(tokens.len()); n_layers];
+
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let global_tid =
+                TileId::new(TileId::GLOBAL_LAYER, TileId::DENSE_EXPERT, SliceKind::Dense);
+            let emb_spec = self.find_tensor(global_tid, "token_embd.weight")?.clone();
+            {
+                let tile_bytes = self.vtm.load_to_ram(global_tid)?;
+                dequant_ggml_row(
+                    emb_spec.ggml_type,
+                    sub_slice(tile_bytes, &emb_spec)?,
+                    tok as usize,
+                    h,
+                    &mut self.scratch.hidden,
+                )?;
+            }
+            for layer_id in 0..self.manifest.layer_count {
+                hiddens_by_layer[layer_id as usize].push(self.scratch.hidden.clone());
+                self.run_layer(layer_id, pos, 0.0)?;
+                router_by_layer[layer_id as usize]
+                    .push(self.scratch.router_logits[..n_exp].to_vec());
+            }
+        }
+        self.reset_kv();
+
+        let mut probes = Vec::new();
+        for &delta in deltas {
+            if delta == 0 {
+                continue;
+            }
+            for src in 0..self.manifest.layer_count {
+                let dst = src + delta;
+                if dst >= self.manifest.layer_count {
+                    continue;
+                }
+                let samples: Vec<CalibrationSample> = hiddens_by_layer[src as usize]
+                    .iter()
+                    .zip(&router_by_layer[dst as usize])
+                    .map(|(hv, rv)| CalibrationSample {
+                        hidden: hv.clone(),
+                        target_logits: rv.clone(),
+                    })
+                    .collect();
+                probes.push(train_rank_r_probe(src, dst, &samples, cfg)?);
+            }
+        }
+        Ok(ProbeBank::new(probes))
     }
 
     pub const fn manifest(&self) -> &MltManifest {
@@ -589,38 +676,48 @@ impl MoeForwardEngine {
                 let up_bytes = sub_slice(tile_bytes, &up_spec)?;
                 let down_bytes = sub_slice(tile_bytes, &down_spec)?;
 
+                let bk = batch.assignments.len();
+                let mut x_batch = Vec::with_capacity(bk * h);
                 for assign in &batch.assignments {
-                    let t_idx = assign.token_idx;
-                    gemv_ggml_bytes(
-                        gate_spec.ggml_type,
-                        gate_bytes,
-                        &ffn_normed[t_idx],
-                        &mut self.scratch.gate_buf,
-                        effn,
-                        h,
-                    )?;
-                    gemv_ggml_bytes(
-                        up_spec.ggml_type,
-                        up_bytes,
-                        &ffn_normed[t_idx],
-                        &mut self.scratch.up_buf,
-                        effn,
-                        h,
-                    )?;
-                    cpu_silu_mul_f32(
-                        &self.scratch.gate_buf,
-                        &self.scratch.up_buf,
-                        &mut self.scratch.swiglu_buf,
-                    )?;
-                    gemv_ggml_bytes(
-                        down_spec.ggml_type,
-                        down_bytes,
-                        &self.scratch.swiglu_buf,
-                        &mut self.scratch.down_buf,
-                        h,
-                        effn,
-                    )?;
-                    for (acc, &val) in moe_accs[t_idx].iter_mut().zip(&self.scratch.down_buf) {
+                    x_batch.extend_from_slice(&ffn_normed[assign.token_idx]);
+                }
+                let mut gate_batch = vec![0.0f32; bk * effn];
+                let mut up_batch = vec![0.0f32; bk * effn];
+                let mut swiglu_batch = vec![0.0f32; bk * effn];
+                let mut down_batch = vec![0.0f32; bk * h];
+
+                gemm_ggml_bytes(
+                    gate_spec.ggml_type,
+                    gate_bytes,
+                    &x_batch,
+                    &mut gate_batch,
+                    effn,
+                    h,
+                    bk,
+                )?;
+                gemm_ggml_bytes(
+                    up_spec.ggml_type,
+                    up_bytes,
+                    &x_batch,
+                    &mut up_batch,
+                    effn,
+                    h,
+                    bk,
+                )?;
+                cpu_silu_mul_f32(&gate_batch, &up_batch, &mut swiglu_batch)?;
+                gemm_ggml_bytes(
+                    down_spec.ggml_type,
+                    down_bytes,
+                    &swiglu_batch,
+                    &mut down_batch,
+                    h,
+                    effn,
+                    bk,
+                )?;
+
+                for (k_i, assign) in batch.assignments.iter().enumerate() {
+                    let down_slice = &down_batch[k_i * h..(k_i + 1) * h];
+                    for (acc, &val) in moe_accs[assign.token_idx].iter_mut().zip(down_slice) {
                         *acc += assign.norm_weight * val;
                     }
                 }

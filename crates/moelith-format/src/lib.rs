@@ -8,14 +8,18 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use moelith_core::{MoelithError, QuantType, Result, SliceKind, TILE_ALIGNMENT, TileId, align_up};
 pub use packer::{
-    ManifestSubTensor, ManifestTile, MltManifest, PackOptions, PackSummary, pack_gguf_to_mlt,
-    verify_mlt_file,
+    ManifestSubTensor, ManifestTile, MltManifest, PackOptions, PackSummary, embed_probes_into_mlt,
+    pack_gguf_to_mlt, read_mlt_probes, verify_mlt_file,
 };
 
 pub const MLT_MAGIC: [u8; 8] = *b"MOELITH\0";
 pub const MLT_FORMAT_VERSION: u16 = 1;
 pub const HEADER_SIZE: usize = 64;
 pub const TILE_ENTRY_SIZE: usize = 64;
+/// `FileHeader::flags` bit 0: container includes BS2+2 bit-sliced delta tiles.
+pub const MLT_FLAG_HAS_DELTAS: u16 = 0x0001;
+/// `FileHeader::flags` bit 1: container includes an embedded RFC-0003 lookahead probes blob.
+pub const MLT_FLAG_HAS_PROBES: u16 = 0x0002;
 
 /// 64-byte RFC-0001 file header (little-endian).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

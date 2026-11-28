@@ -3,6 +3,7 @@
 
 pub mod coalesce;
 pub mod forward;
+pub mod spec_decode;
 
 pub use coalesce::{
     CoalescedExpertBatch, CoalescedLayerPlan, ComputePlacement, SpecVerifyOutcome,
@@ -10,6 +11,9 @@ pub use coalesce::{
     verify_greedy_draft_sequence,
 };
 pub use forward::{BatchForwardOutput, MoeForwardEngine, argmax_token};
+pub use spec_decode::{
+    DraftModel, NgramDraftModel, SpecDecodeConfig, SpecDecodeResult, SpeculativeDecoder,
+};
 
 /// Dynamically bounds speculative draft depth `K` so cold-expert fetches never explode `PCIe`/`NVMe`.
 #[derive(Debug, Clone, Copy)]

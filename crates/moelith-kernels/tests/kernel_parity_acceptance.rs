@@ -5,8 +5,9 @@
 
 use moelith_kernels::{
     cosine_similarity, cpu_dequant_q4_k_gemv, cpu_dequant_q8_0_gemv, cpu_gemv_f32,
-    cpu_gqa_attention_f32, cpu_rope_f32, cuda_dequant_q4_k_gemv, cuda_rms_norm_f32,
-    cuda_silu_mul_f32, dequant_ggml_row, gemv_ggml_bytes, has_cuda_kernels, max_abs_err,
+    cpu_gqa_attention_f32, cpu_rope_f32, cuda_dequant_q4_k_gemm, cuda_dequant_q4_k_gemv,
+    cuda_rms_norm_f32, cuda_silu_mul_f32, dequant_ggml_row, gemm_ggml_bytes, gemv_ggml_bytes,
+    has_cuda_kernels, max_abs_err,
 };
 
 fn fp16_bits_to_f64(bits: u16) -> f64 {
@@ -1006,5 +1007,85 @@ fn dequant_ggml_row_q6_k_matches_fp64_reference() {
         let expected = fp64_q6_k_dequant_row_reference(&q6k_blocks, r, cols);
         let err = max_abs_err(&expected, &out).unwrap();
         assert!(err < 1e-5, "Q6_K dequant row {r} err={err} >= 1e-5");
+    }
+}
+
+#[test]
+fn gemm_ggml_bytes_f32_and_q4_k_and_cuda_q4_k_match_fp64_reference() {
+    assert!(
+        has_cuda_kernels(),
+        "expected has_cuda_kernels() == true on this host"
+    );
+
+    let batch_k = 6usize;
+    let rows = 16usize;
+    let cols = 512usize;
+
+    let x: Vec<f32> = (0..batch_k * cols)
+        .map(|i| ((i as f32) * 0.031 - 1.1).sin() * 0.8)
+        .collect();
+
+    // 1. F32 batched GEMM (ggml_type = 0)
+    {
+        let mut weights_f32 = Vec::with_capacity(rows * cols);
+        let mut weight_bytes = Vec::with_capacity(rows * cols * 4);
+        for i in 0..rows * cols {
+            let w = ((i as f32) * 0.019 + 0.4).cos() * 1.1;
+            weights_f32.push(w);
+            weight_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let mut expected = Vec::with_capacity(batch_k * rows);
+        for k in 0..batch_k {
+            expected.extend(fp64_gemv_reference(
+                &weights_f32,
+                &x[k * cols..(k + 1) * cols],
+                rows,
+                cols,
+            ));
+        }
+
+        let mut actual = vec![0.0f32; batch_k * rows];
+        gemm_ggml_bytes(0, &weight_bytes, &x, &mut actual, rows, cols, batch_k).unwrap();
+        let err = max_abs_err(&expected, &actual).unwrap();
+        assert!(err < 1e-4, "F32 gemm max_abs_err={err} >= 1e-4");
+    }
+
+    // 2. Q4_K batched CPU GEMM (ggml_type = 12) + native RTX 4090 CUDA Q4_K batched GEMM
+    {
+        let blocks = make_q4_k_blocks(rows, cols);
+        let mut expected = Vec::with_capacity(batch_k * rows);
+        for k in 0..batch_k {
+            expected.extend(fp64_q4_k_gemv_reference(
+                &blocks,
+                &x[k * cols..(k + 1) * cols],
+                rows,
+                cols,
+            ));
+        }
+
+        let mut cpu_actual = vec![0.0f32; batch_k * rows];
+        gemm_ggml_bytes(12, &blocks, &x, &mut cpu_actual, rows, cols, batch_k).unwrap();
+        let cpu_err = max_abs_err(&expected, &cpu_actual).unwrap();
+
+        let mut cuda_actual = vec![0.0f32; batch_k * rows];
+        cuda_dequant_q4_k_gemm(&blocks, &x, &mut cuda_actual, rows, cols, batch_k).unwrap();
+        let cuda_err = max_abs_err(&expected, &cuda_actual).unwrap();
+        let cuda_cos = cosine_similarity(&expected, &cuda_actual).unwrap();
+        println!(
+            "q4_k_gemm parity (batch_k={batch_k}, rows={rows}, cols={cols}): cpu_max_abs_err={cpu_err:.6e}, cuda_max_abs_err={cuda_err:.6e}, cuda_cos_sim={cuda_cos:.8}"
+        );
+        assert!(
+            cpu_err < 1e-4,
+            "CPU Q4_K gemm max_abs_err={cpu_err} >= 1e-4"
+        );
+        assert!(
+            cuda_err < 1e-3,
+            "CUDA Q4_K gemm max_abs_err={cuda_err} >= 1e-3"
+        );
+        assert!(
+            cuda_cos > 0.999_99,
+            "CUDA Q4_K gemm cosine_sim={cuda_cos} <= 0.99999"
+        );
     }
 }

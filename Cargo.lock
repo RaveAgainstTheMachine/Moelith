@@ -164,6 +164,7 @@ dependencies = [
  "moelith-core",
  "moelith-format",
  "moelith-kernels",
+ "moelith-router",
  "moelith-spec",
  "moelith-vtm",
  "serde",

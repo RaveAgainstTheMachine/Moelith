@@ -108,6 +108,22 @@ unsafe extern "C" {
         rows: usize,
         cols: usize,
     ) -> i32;
+    fn moelith_cpu_gemm_f32(
+        weights: *const f32,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+        batch_k: usize,
+    ) -> i32;
+    fn moelith_cpu_dequant_q4_k_gemm(
+        blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+        batch_k: usize,
+    ) -> i32;
 }
 
 #[cfg(moelith_has_cuda)]
@@ -131,6 +147,14 @@ unsafe extern "C" {
         out: *mut f32,
         rows: usize,
         cols: usize,
+    ) -> i32;
+    fn moelith_cuda_dequant_q4_k_gemm_host(
+        blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+        batch_k: usize,
     ) -> i32;
 }
 
@@ -915,6 +939,139 @@ pub fn dequant_ggml_row(
         other => Err(MoelithError::Unsupported(format!(
             "unsupported ggml_type {other} in dequant_ggml_row"
         ))),
+    }
+}
+
+/// Safe wrapper over native CUDA batched `Q4_K` dequantize + GEMM kernel (`batch_k >= 1`).
+pub fn cuda_dequant_q4_k_gemm(
+    blocks: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+    batch_k: usize,
+) -> Result<()> {
+    #[cfg(moelith_has_cuda)]
+    {
+        if rows == 0 || cols == 0 || batch_k == 0 || !cols.is_multiple_of(256) {
+            return Err(MoelithError::InvalidArg(
+                "invalid Q4_K GEMM dimensions".into(),
+            ));
+        }
+        if blocks.len() < rows * (cols / 256) * 144
+            || x.len() != batch_k * cols
+            || out.len() != batch_k * rows
+        {
+            return Err(MoelithError::InvalidArg("Q4_K GEMM buffer mismatch".into()));
+        }
+        // SAFETY: Bounds verified above.
+        let rc = unsafe {
+            moelith_cuda_dequant_q4_k_gemm_host(
+                blocks.as_ptr(),
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                rows,
+                cols,
+                batch_k,
+            )
+        };
+        if rc != 0 {
+            return Err(MoelithError::Io(std::io::Error::other(format!(
+                "cuda_q4_k_gemm failed rc={rc}"
+            ))));
+        }
+        Ok(())
+    }
+    #[cfg(not(moelith_has_cuda))]
+    {
+        let _ = (blocks, x, out, rows, cols, batch_k);
+        Err(MoelithError::Unsupported(
+            "CUDA kernels not compiled".into(),
+        ))
+    }
+}
+
+/// Batched quantized/dense GEMM (`out[k, r] = dot(weights[r, :], x[k, :])`) amortizing
+/// weight dequantization across `batch_k` coalesced tokens (RFC-0004).
+pub fn gemm_ggml_bytes(
+    ggml_type: u32,
+    weights: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+    batch_k: usize,
+) -> Result<()> {
+    if rows == 0 || cols == 0 || batch_k == 0 {
+        return Err(MoelithError::InvalidArg("invalid GEMM dimensions".into()));
+    }
+    if x.len() != batch_k * cols || out.len() != batch_k * rows {
+        return Err(MoelithError::InvalidArg(
+            "GEMM buffer length mismatch".into(),
+        ));
+    }
+    match ggml_type {
+        0 => {
+            if weights.len() < rows * cols * 4 {
+                return Err(MoelithError::InvalidArg(
+                    "F32 GEMM weights too short".into(),
+                ));
+            }
+            let f32_buf: Vec<f32> = weights[..rows * cols * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            // SAFETY: Bounds verified above.
+            let rc = unsafe {
+                moelith_cpu_gemm_f32(
+                    f32_buf.as_ptr(),
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    rows,
+                    cols,
+                    batch_k,
+                )
+            };
+            if rc != 0 {
+                return Err(MoelithError::InvalidArg(format!("cpu_gemm_f32 rc={rc}")));
+            }
+            Ok(())
+        }
+        12 => {
+            if !cols.is_multiple_of(256) || weights.len() < rows * (cols / 256) * 144 {
+                return Err(MoelithError::InvalidArg("Q4_K GEMM buffer mismatch".into()));
+            }
+            // SAFETY: Bounds verified above.
+            let rc = unsafe {
+                moelith_cpu_dequant_q4_k_gemm(
+                    weights.as_ptr(),
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    rows,
+                    cols,
+                    batch_k,
+                )
+            };
+            if rc != 0 {
+                return Err(MoelithError::InvalidArg(format!("cpu_q4_k_gemm rc={rc}")));
+            }
+            Ok(())
+        }
+        _ => {
+            for k in 0..batch_k {
+                gemv_ggml_bytes(
+                    ggml_type,
+                    weights,
+                    &x[k * cols..(k + 1) * cols],
+                    &mut out[k * rows..(k + 1) * rows],
+                    rows,
+                    cols,
+                )?;
+            }
+            Ok(())
+        }
     }
 }
 

@@ -507,3 +507,133 @@ pub fn verify_mlt_file(path: impl AsRef<Path>, verify_checksums: bool) -> Result
 
     Ok(index)
 }
+
+/// Reads the optional RFC-0003 embedded lookahead probes blob from a `.mlt` file.
+/// Returns `Ok(None)` when `header.probes_len == 0`.
+pub fn read_mlt_probes(path: impl AsRef<Path>) -> Result<Option<Vec<u8>>> {
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    let index = read_mlt_index(&mut reader)?;
+    if index.header.probes_len == 0 {
+        return Ok(None);
+    }
+    let end = index
+        .header
+        .probes_offset
+        .checked_add(index.header.probes_len)
+        .ok_or_else(|| MoelithError::InvalidFormat("probes range overflow".into()))?;
+    if end > file_len {
+        return Err(MoelithError::InvalidFormat(
+            "probes blob exceeds EOF".into(),
+        ));
+    }
+    let len = usize::try_from(index.header.probes_len)
+        .map_err(|_| MoelithError::InvalidFormat("probes blob too large".into()))?;
+    reader.seek(SeekFrom::Start(index.header.probes_offset))?;
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    Ok(Some(buf))
+}
+
+/// Streams an existing `.mlt` container into `output_path` with a 4096B-aligned RFC-0003
+/// `probes_blob` embedded at `FileHeader::probes_offset` (`flags |= MLT_FLAG_HAS_PROBES`).
+pub fn embed_probes_into_mlt(
+    input_mlt: impl AsRef<Path>,
+    output_mlt: impl AsRef<Path>,
+    probes_blob: &[u8],
+) -> Result<MltIndex> {
+    let mut src_file = File::open(&input_mlt)?;
+    let orig_index = read_mlt_index(&mut src_file)?;
+
+    let align = u64::from(TILE_ALIGNMENT);
+    let manifest_bytes = orig_index.manifest_json.as_bytes();
+    let manifest_offset = align;
+    let manifest_padded = align_up(manifest_bytes.len() as u64, align)
+        .ok_or_else(|| MoelithError::InvalidFormat("manifest size overflow".into()))?
+        .max(align);
+    let directory_offset = manifest_offset + manifest_padded;
+    let dir_bytes = (orig_index.tiles.len() as u64) * (TILE_ENTRY_SIZE as u64);
+    let dir_padded = align_up(dir_bytes, align)
+        .ok_or_else(|| MoelithError::InvalidFormat("directory size overflow".into()))?
+        .max(align);
+
+    let (probes_offset, probes_len, probes_padded, flags) = if probes_blob.is_empty() {
+        (
+            0u64,
+            0u64,
+            0u64,
+            orig_index.header.flags & !crate::MLT_FLAG_HAS_PROBES,
+        )
+    } else {
+        let p_off = directory_offset + dir_padded;
+        let p_len = probes_blob.len() as u64;
+        let p_pad = align_up(p_len, align)
+            .ok_or_else(|| MoelithError::InvalidFormat("probes size overflow".into()))?
+            .max(align);
+        (
+            p_off,
+            p_len,
+            p_pad,
+            orig_index.header.flags | crate::MLT_FLAG_HAS_PROBES,
+        )
+    };
+
+    let mut cursor = directory_offset + dir_padded + probes_padded;
+    let mut new_entries = Vec::with_capacity(orig_index.tiles.len());
+    for entry in &orig_index.tiles {
+        let mut updated = *entry;
+        updated.file_offset = cursor;
+        cursor = cursor
+            .checked_add(updated.padded_len)
+            .ok_or_else(|| MoelithError::InvalidFormat("container size overflow".into()))?;
+        new_entries.push(updated);
+    }
+
+    let header = FileHeader {
+        format_version: MLT_FORMAT_VERSION,
+        flags,
+        tile_alignment: TILE_ALIGNMENT,
+        manifest_offset,
+        manifest_len: manifest_bytes.len() as u64,
+        directory_offset,
+        tile_count: new_entries.len() as u64,
+        probes_offset,
+        probes_len,
+    };
+
+    let out_file = File::create(&output_mlt)?;
+    let mut writer = BufWriter::with_capacity(STREAM_BUF_BYTES, out_file);
+    writer.write_all(&header.to_bytes())?;
+    write_zero_pad(&mut writer, manifest_offset - HEADER_SIZE as u64)?;
+    writer.write_all(manifest_bytes)?;
+    write_zero_pad(&mut writer, manifest_padded - manifest_bytes.len() as u64)?;
+    for entry in &new_entries {
+        writer.write_all(&entry.to_bytes())?;
+    }
+    write_zero_pad(&mut writer, dir_padded - dir_bytes)?;
+
+    if !probes_blob.is_empty() {
+        writer.write_all(probes_blob)?;
+        write_zero_pad(&mut writer, probes_padded - probes_len)?;
+    }
+
+    let mut copy_buf = vec![0u8; STREAM_BUF_BYTES];
+    for orig in &orig_index.tiles {
+        src_file.seek(SeekFrom::Start(orig.file_offset))?;
+        let mut rem = orig.padded_len;
+        while rem > 0 {
+            let want = usize::try_from(rem.min(copy_buf.len() as u64)).unwrap_or(copy_buf.len());
+            src_file.read_exact(&mut copy_buf[..want])?;
+            writer.write_all(&copy_buf[..want])?;
+            rem -= want as u64;
+        }
+    }
+    writer.flush()?;
+
+    Ok(MltIndex {
+        header,
+        manifest_json: orig_index.manifest_json,
+        tiles: new_entries,
+    })
+}

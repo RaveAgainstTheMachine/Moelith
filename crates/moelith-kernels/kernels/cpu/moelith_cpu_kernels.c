@@ -1,6 +1,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 /* IEEE-754 binary16 -> binary32 conversion (bit-exact, no libm dependency). */
 static inline float fp16_to_f32(uint16_t h) {
@@ -550,6 +551,105 @@ int32_t moelith_cpu_dequant_iq4_xs_gemv(
             }
         }
         out[r] = (float)acc;
+    }
+    return 0;
+}
+
+/* Batched FP32 GEMM: out[k, r] = dot(weights[r, :], x[k, :]) for k in 0..batch_k. */
+int32_t moelith_cpu_gemm_f32(
+    const float *weights,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols,
+    size_t batch_k
+) {
+    if (!weights || !x || !out || rows == 0 || cols == 0 || batch_k == 0) {
+        return 1;
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        const float *w_row = weights + r * cols;
+        for (size_t k = 0; k < batch_k; ++k) {
+            const float *xk = x + k * cols;
+            double acc = 0.0;
+            for (size_t c = 0; c < cols; ++c) {
+                acc += (double)w_row[c] * (double)xk[c];
+            }
+            out[k * rows + r] = (float)acc;
+        }
+    }
+    return 0;
+}
+
+/* Batched Q4_K dequantize-once GEMM: amortizes Q4_K weight dequantization over `batch_k` tokens. */
+int32_t moelith_cpu_dequant_q4_k_gemm(
+    const uint8_t *blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols,
+    size_t batch_k
+) {
+    if (!blocks || !x || !out || rows == 0 || cols == 0 || batch_k == 0 || (cols % 256u) != 0) {
+        return 1;
+    }
+    size_t bpr = cols / 256u;
+    size_t row_stride = bpr * 144u;
+    double stack_acc[64];
+    double *row_acc = (batch_k <= 64u) ? stack_acc : (double *)malloc(batch_k * sizeof(double));
+    if (!row_acc) {
+        return 2;
+    }
+    double deq[256];
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t *row_ptr = blocks + r * row_stride;
+        for (size_t k = 0; k < batch_k; ++k) {
+            row_acc[k] = 0.0;
+        }
+        for (size_t b = 0; b < bpr; ++b) {
+            const uint8_t *blk = row_ptr + b * 144u;
+            uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+            uint16_t dmin_bits = (uint16_t)blk[2] | ((uint16_t)blk[3] << 8);
+            double d = (double)fp16_to_f32(d_bits);
+            double dmin = (double)fp16_to_f32(dmin_bits);
+            const uint8_t *scales = blk + 4u;
+            const uint8_t *qs = blk + 16u;
+
+            int is = 0;
+            size_t off = 0;
+            for (int j = 0; j < 256; j += 64) {
+                uint8_t sc1, m1, sc2, m2;
+                get_scale_min_k4(is, scales, &sc1, &m1);
+                get_scale_min_k4(is + 1, scales, &sc2, &m2);
+                double d1 = d * (double)sc1;
+                double min1 = dmin * (double)m1;
+                double d2 = d * (double)sc2;
+                double min2 = dmin * (double)m2;
+                const uint8_t *q = qs + (j / 2);
+                for (size_t l = 0; l < 32u; ++l) {
+                    deq[off + l] = d1 * (double)(q[l] & 0x0Fu) - min1;
+                    deq[off + 32u + l] = d2 * (double)(q[l] >> 4) - min2;
+                }
+                off += 64u;
+                is += 2;
+            }
+
+            size_t col_base = b * 256u;
+            for (size_t k = 0; k < batch_k; ++k) {
+                const float *xk = x + k * cols + col_base;
+                double acc = row_acc[k];
+                for (size_t i = 0; i < 256u; ++i) {
+                    acc += deq[i] * (double)xk[i];
+                }
+                row_acc[k] = acc;
+            }
+        }
+        for (size_t k = 0; k < batch_k; ++k) {
+            out[k * rows + r] = (float)row_acc[k];
+        }
+    }
+    if (batch_k > 64u) {
+        free(row_acc);
     }
     return 0;
 }

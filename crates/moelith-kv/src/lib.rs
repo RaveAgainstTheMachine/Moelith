@@ -67,6 +67,13 @@ impl LayerKvCache {
         self.seq_len = 0;
     }
 
+    /// Rewinds active KV length to `new_seq_len` (used on speculative draft rejection).
+    pub fn truncate(&mut self, new_seq_len: usize) {
+        if new_seq_len < self.seq_len {
+            self.seq_len = new_seq_len;
+        }
+    }
+
     /// Writes `k` and `v` vectors for token position `pos` (wrapping cleanly at `max_seq_len`).
     pub fn write(&mut self, pos: usize, k: &[f32], v: &[f32]) {
         let stride = self.n_kv_heads * self.head_dim;
