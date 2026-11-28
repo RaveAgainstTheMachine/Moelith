@@ -54,12 +54,26 @@ Offset 0x1000  ├────────────────────�
 | `0` | `2` | `layer_id` | Transformer layer index (`0xFFFF` for global embeddings/head/vision) |
 | `2` | `2` | `expert_id` | Routed expert index (`0xFFFF` for dense/shared weights) |
 | `4` | `1` | `slice_kind` | `0 = Base`, `1 = Delta`, `2 = Dense`, `3 = NgramTable`, `4 = Vision` |
-| `5` | `1` | `quant_type` | `0 = FP16`, `1 = BF16`, `2 = FP8_E4M3`, `3 = Q4_K`, `4 = IQ3_S`, `5 = IQ2_XS`, `6 = BS2_BASE`, `7 = BS2_DELTA` |
+| `5` | `1` | `quant_type` | `0 = FP16`, `1 = BF16`, `2 = FP8_E4M3`, `3 = Q4_K`, `4 = IQ3_S`, `5 = IQ2_XS`, `6 = BS2_BASE`, `7 = BS2_DELTA`, `8 = F32`, `9 = Q8_0`, `10 = Q6_K`, `11 = Q5_K`, `12 = Q4_0`, `13 = TQ1_0`, `254 = Mixed` (composite tile; per-subtensor dtypes in manifest) |
 | `6` | `2` | `reserved` | Must be `0` |
 | `8` | `8` | `file_offset` | **Must be a multiple of `tile_alignment` (`4096`)** |
 | `16` | `8` | `byte_len` | Actual serialized tensor bytes (`<= padded_len`) |
 | `24` | `8` | `padded_len` | Disk footprint rounded up to `tile_alignment` (for `O_DIRECT` read size) |
 | `32` | `32` | `sha256` | SHA-256 digest of the `byte_len` payload bytes (all-zero only if unverified draft) |
+
+### 2.3 JSON Model Manifest Schema (Composite Tiles)
+
+To enable **single-IOP NVMe fetching** of an entire expert (`ffn_gate` + `ffn_up` + `ffn_down`) or a layer's dense backbone (norms, attention projections, router gate), a single `.mlt` tile may pack multiple contiguous sub-tensors. The UTF-8 JSON manifest records:
+- Top-level model metadata (`arch`, `source_format`, `layer_count`, `expert_count`, `hidden_size`, etc.).
+- `tiles`: map/list of tile descriptors indexed by `(layer_id, expert_id, slice_kind)` containing an ordered `tensors` array:
+  - `name`: canonical tensor name (e.g., `blk.0.ffn_gate.3.weight`)
+  - `shape`: tensor dimensions (`[u64]`)
+  - `ggml_type`: original GGML type id (`u32`) for lossless round-trip
+  - `quant_type`: Moelith `QuantType` id (`u8`)
+  - `offset_in_tile`: byte offset relative to the tile's `file_offset`
+  - `byte_len`: exact byte length of the sub-tensor within the tile
+
+When all sub-tensors in a tile share the same `QuantType`, `TileEntry.quant_type` stores that type; otherwise `TileEntry.quant_type = 254` (`Mixed`).
 
 ## 3. Companion `.mlt.usage` Sidecar
 

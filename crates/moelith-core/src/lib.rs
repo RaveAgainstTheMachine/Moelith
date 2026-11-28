@@ -67,6 +67,14 @@ pub enum QuantType {
     Iq2Xs = 5,
     Bs2Base = 6,
     Bs2Delta = 7,
+    F32 = 8,
+    Q8_0 = 9,
+    Q6K = 10,
+    Q5K = 11,
+    Q4_0 = 12,
+    Tq1_0 = 13,
+    /// Composite tile containing sub-tensors with distinct dtypes (recorded in manifest).
+    Mixed = 254,
 }
 
 impl TryFrom<u8> for QuantType {
@@ -82,6 +90,13 @@ impl TryFrom<u8> for QuantType {
             5 => Ok(Self::Iq2Xs),
             6 => Ok(Self::Bs2Base),
             7 => Ok(Self::Bs2Delta),
+            8 => Ok(Self::F32),
+            9 => Ok(Self::Q8_0),
+            10 => Ok(Self::Q6K),
+            11 => Ok(Self::Q5K),
+            12 => Ok(Self::Q4_0),
+            13 => Ok(Self::Tq1_0),
+            254 => Ok(Self::Mixed),
             _ => Err(MoelithError::InvalidFormat(format!(
                 "unknown quant_type byte: {value}"
             ))),

@@ -1,11 +1,10 @@
 //! `moelith` CLI & future `moelithd` OpenAI/Anthropic-compatible inference daemon.
 
 use std::env;
-use std::fs::File;
 use std::process::ExitCode;
 
 use moelith_core::{TILE_ALIGNMENT, VERSION};
-use moelith_format::read_mlt_index;
+use moelith_format::verify_mlt_file;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -21,22 +20,33 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("verify-mlt") => {
-            let Some(path) = args.get(1) else {
-                eprintln!("usage: moelith verify-mlt <path.mlt>");
+            let mut path: Option<&str> = None;
+            let mut verify_checksums = false;
+            for arg in args.iter().skip(1) {
+                if arg == "--checksums" {
+                    verify_checksums = true;
+                } else if path.is_none() {
+                    path = Some(arg.as_str());
+                }
+            }
+            let Some(path) = path else {
+                eprintln!("usage: moelith verify-mlt <path.mlt> [--checksums]");
                 return ExitCode::FAILURE;
             };
-            match File::open(path)
-                .map_err(Into::into)
-                .and_then(|mut f| read_mlt_index(&mut f))
-            {
+            match verify_mlt_file(path, verify_checksums) {
                 Ok(index) => {
                     println!(
-                        "OK: {} (format v{}, alignment={}B, tiles={}, manifest={}B)",
+                        "OK: {} (format v{}, alignment={}B, tiles={}, manifest={}B, checksums={})",
                         path,
                         index.header.format_version,
                         index.header.tile_alignment,
                         index.tiles.len(),
-                        index.manifest_json.len()
+                        index.manifest_json.len(),
+                        if verify_checksums {
+                            "verified"
+                        } else {
+                            "skipped"
+                        }
                     );
                     ExitCode::SUCCESS
                 }

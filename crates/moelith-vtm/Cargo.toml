@@ -5,7 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libc = "0.2"
+libloading = "0.8"
 moelith-core = { path = "../moelith-core" }
+moelith-format = { path = "../moelith-format" }
+sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
 
 [lints]
 workspace = true

@@ -1,9 +1,16 @@
 //! RFC-0001 `.mlt` 4096-byte-aligned tensor tile container reader/writer.
 
+pub mod gguf;
+pub mod packer;
+
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use moelith_core::{MoelithError, QuantType, Result, SliceKind, TILE_ALIGNMENT, TileId, align_up};
+pub use packer::{
+    ManifestSubTensor, ManifestTile, MltManifest, PackOptions, PackSummary, pack_gguf_to_mlt,
+    verify_mlt_file,
+};
 
 pub const MLT_MAGIC: [u8; 8] = *b"MOELITH\0";
 pub const MLT_FORMAT_VERSION: u16 = 1;
@@ -187,7 +194,7 @@ pub struct TileInput<'a> {
     pub sha256: [u8; 32],
 }
 
-fn write_zero_pad<W: Write>(writer: &mut W, count: u64) -> Result<()> {
+pub(crate) fn write_zero_pad<W: Write>(writer: &mut W, count: u64) -> Result<()> {
     let zeros = [0u8; 4096];
     let mut rem = count;
     while rem > 0 {

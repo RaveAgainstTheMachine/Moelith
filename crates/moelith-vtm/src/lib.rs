@@ -1,8 +1,19 @@
-//! RFC-0002 4-Tier Virtual Tensor Memory (VTM) pager types, residency state machine, and traits.
+//! RFC-0002 4-Tier Virtual Tensor Memory (VTM) pager types, residency state machine, and engine.
+
+pub mod aligned;
+pub mod cache;
+pub mod cuda;
+pub mod engine;
+pub mod storage;
 
 use std::collections::HashMap;
 
+pub use aligned::AlignedBuffer;
+pub use cache::WTinyLfuSketch;
+pub use cuda::{CudaRuntime, VramSlabPool};
+pub use engine::{VtmConfig, VtmEngine, VtmStats};
 use moelith_core::{MemoryTier, MoelithError, Result, TileId};
+pub use storage::{DirectTileReader, IoBackendKind, TileReadRequest};
 
 /// Hard byte budgets per physical tier (RFC-0002).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,21 +66,49 @@ impl PageTable {
             MemoryTier::Ram => ResidencyState::ResidentRam,
             MemoryTier::Nvme | MemoryTier::Mesh => ResidencyState::ColdOnDisk,
         };
+        let pin_count = self.entries.get(&tile).map_or(0, |e| e.pin_count);
+        let hits = self.entries.get(&tile).map_or(1, |e| e.hits + 1);
         self.entries.insert(
             tile,
             PageEntry {
                 state,
-                pin_count: 0,
+                pin_count,
                 byte_len,
-                hits: 1,
+                hits,
             },
         );
+    }
+
+    pub fn set_state(&mut self, tile: TileId, state: ResidencyState) {
+        if let Some(entry) = self.entries.get_mut(&tile) {
+            entry.state = state;
+        }
+    }
+
+    pub fn mark_cold(&mut self, tile: TileId) {
+        if let Some(entry) = self.entries.get_mut(&tile) {
+            entry.state = ResidencyState::ColdOnDisk;
+        }
+    }
+
+    pub fn record_hit(&mut self, tile: TileId) {
+        if let Some(entry) = self.entries.get_mut(&tile) {
+            entry.hits += 1;
+        }
     }
 
     pub fn state(&self, tile: TileId) -> ResidencyState {
         self.entries
             .get(&tile)
             .map_or(ResidencyState::ColdOnDisk, |e| e.state)
+    }
+
+    pub fn pin_count(&self, tile: TileId) -> u32 {
+        self.entries.get(&tile).map_or(0, |e| e.pin_count)
+    }
+
+    pub fn hits(&self, tile: TileId) -> u64 {
+        self.entries.get(&tile).map_or(0, |e| e.hits)
     }
 
     pub fn pin(&mut self, tile: TileId) -> Result<()> {
