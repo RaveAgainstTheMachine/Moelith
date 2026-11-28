@@ -3,6 +3,15 @@
 All notable changes to **Moelith** are documented in this file.
 This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), enforced automatically across `Cargo.toml`, `include/moelith/c_api.h`, `AGENTS.md`, and `CHANGELOG.md` by `./scripts/preflight.sh`.
 
+## [0.6.1] - 2026-11-28
+
+### Quant Coverage for Audited Checkpoints (`IQ3_S` + 11-Type CUDA Parity), Placement Telemetry & Prefill LM-Head Skip
+- **`IQ3_S` (CPU + CUDA) & 11-Type CUDA `*_dev` GEMV Parity (`6.1A`):** Implemented `IQ3_S` (`ggml_type = 21`, `110 B / 256 elems`) in C11 CPU and warp-parallel CUDA `*_dev` using the byte-exact 512-entry `iq3s_grid` codebook from `llama.cpp` `ggml/src/ggml-common.h` (`b1b770d90d`, build `12359`, MIT-attributed, SHA-256 checksum-tested). Added 7 additional warp-parallel CUDA `*_dev` GEMV kernels (`F16`, `Q4_0`, `Q8_0`, `Q5_K`, `IQ4_NL`, `IQ4_XS`, `BF16`) and expanded `dequant_ggml_row` so `SUPPORTED_CUDA_DEV_GEMV_TYPES == SUPPORTED_GEMV_TYPES == SUPPORTED_ROW_TYPES == &[0, 1, 2, 8, 12, 13, 14, 20, 21, 23, 30]`.
+- **Ground-Truth `libggml-base.so` Oracle & Committed CI Golden Vectors:** Added `tests/parity/dump_ggml_dequant.c` + `check_ggml_dequant_oracle.py` linking pinned `libggml-base.so` (`b1b770d90d`) on valid finite-scale + zero/extreme edge-case blocks, and committed `crates/moelith-kernels/tests/fixtures/ggml_dequant_golden.bin` (`58 KiB`) verifying all 11 dequantizers in CI without requiring `libggml-base.so`.
+- **Zero Silent Fallback Telemetry & Strict CUDA Gate:** Added `QuantPlacementSummary` (`cuda` / `cpu` / `cpu_fallback` per `ggml_type`) on `/v1/admin/load` and `/v1/models`, `moelith_cuda_cpu_fallback_ops_total` on `/metrics`, and opt-in `strict_cuda` (`MOELITH_CUDA_STRICT=1` / `/v1/admin/load` `"strict_cuda": true`) refusing load when any tensor requires CPU fallback under CUDA.
+- **Prefill LM-Head & Last-Layer O/FFN Skip (`6.1B`):** Added `MoeForwardEngine::prefill_tokens` with per-token cancellation callback (`on_token`), skipping final `RMSNorm` + LM Head + argmax and dead last-layer O-projection/FFN/MoE work after KV write on all non-final prompt tokens (`0..N-1`). Verified bit-identical parity on CPU & CUDA and `-9.5 ms` TTFT (`146.2 ms` → `136.7 ms`, `146.30 tok/s`) on RTX 4090 `Qwen3-4B-Q4_K_M`.
+- **Real-Checkpoint 7-Quant Tier-1 CUDA KL Gates (`6.1C`):** Verified all 7 `Qwen3-4B` quant variants (`IQ3_S`, `Q5_K_M`, `Q8_0`, `Q4_0`, `IQ4_NL`, `IQ4_XS`, `Q4_K_M`) against pinned `llama.cpp` GPU (`b1b770d90d`) with **100% clear-margin (`>= 0.5` logits) agreement (`149/149`)** and independent role-split acceptance + failure-injection verification (`docs/benchmarks/v0.6.1-cuda-quants-and-prefill-rtx4090.md`).
+
 ## [0.6.0] - 2026-11-28
 
 ### Phase 6: GPU-Resident CUDA Forward Path & Decoupled `ComputeBackend` (Milestones 6A–6D)

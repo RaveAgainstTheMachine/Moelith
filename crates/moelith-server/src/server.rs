@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use moelith_core::{MoelithError, Result, VERSION};
 use moelith_format::{BpeTokenizer, ChatMessageInput, MltManifest, read_mlt_tokenizer};
-use moelith_spec::{ComputeBackend, MoeForwardEngine};
+use moelith_spec::{ComputeBackend, MoeForwardEngine, QuantPlacementSummary};
 use moelith_vtm::{TierBudgets, VtmConfig, VtmEngine, VtmStats};
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +44,13 @@ impl LoadedRuntime {
             Self::TileOnly(v) => v.stats(),
         }
     }
+
+    const fn cuda_cpu_fallback_ops(&self) -> u64 {
+        match self {
+            Self::FullMoe { engine, .. } => engine.cuda_cpu_fallback_ops(),
+            Self::TileOnly(_) => 0,
+        }
+    }
 }
 
 struct LoadedModel {
@@ -62,12 +69,13 @@ struct AtomicMetrics {
     vram_evictions: AtomicU64,
     cuda_active: AtomicBool,
     compute_backend_cuda: AtomicBool,
+    cuda_cpu_fallback_ops: AtomicU64,
     tokens_generated: AtomicU64,
     prefill_tokens_total: AtomicU64,
 }
 
 impl AtomicMetrics {
-    fn sync_from_stats(&self, s: VtmStats) {
+    fn sync_from_stats(&self, s: VtmStats, cuda_cpu_fallback_ops: u64) {
         self.model_loaded.store(true, Ordering::Release);
         self.nvme_reads.store(s.nvme_reads, Ordering::Relaxed);
         self.nvme_bytes.store(s.nvme_bytes, Ordering::Relaxed);
@@ -77,6 +85,8 @@ impl AtomicMetrics {
         self.vram_evictions
             .store(s.vram_evictions, Ordering::Relaxed);
         self.cuda_active.store(s.cuda_active, Ordering::Relaxed);
+        self.cuda_cpu_fallback_ops
+            .store(cuda_cpu_fallback_ops, Ordering::Relaxed);
     }
 
     fn clear_model(&self) {
@@ -91,6 +101,7 @@ struct ModelInfoSnapshot {
     max_context: usize,
     has_tokenizer: bool,
     compute_backend: String,
+    quant_placement: QuantPlacementSummary,
 }
 
 /// Shared runtime state owned by [`MoelithServer`].
@@ -127,6 +138,7 @@ pub struct LoadOptions {
     pub ram_budget_bytes: usize,
     pub max_context: Option<usize>,
     pub allow_tile_only: bool,
+    pub strict_cuda: bool,
 }
 
 impl DaemonState {
@@ -160,11 +172,13 @@ impl DaemonState {
                 ram_budget_bytes,
                 max_context: None,
                 allow_tile_only: false,
+                strict_cuda: false,
             },
         )
     }
 
     /// Loads a `.mlt` container into `MoeForwardEngine` (or `TileOnly` only when explicitly enabled).
+    #[allow(clippy::too_many_lines)]
     pub fn load_model_with_options(
         &self,
         path: impl AsRef<Path>,
@@ -200,12 +214,23 @@ impl DaemonState {
             requested_ctx
         };
 
-        let (runtime, arch, tiles, has_tokenizer, compute_backend) =
-            match MoeForwardEngine::open(path.as_ref(), cfg, effective_ctx) {
+        let env_strict = std::env::var("MOELITH_CUDA_STRICT")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let strict_cuda = opts.strict_cuda || env_strict;
+
+        let (runtime, arch, tiles, has_tokenizer, compute_backend, quant_placement) =
+            match MoeForwardEngine::open_with_options(
+                path.as_ref(),
+                cfg,
+                effective_ctx,
+                ComputeBackend::Auto,
+                strict_cuda,
+            ) {
                 Ok(moe) => {
                     let arch = moe.manifest().arch.clone();
                     let tiles = moe.manifest().tiles.len();
                     let backend_str = moe.active_backend().as_str().to_owned();
+                    let quant_placement = moe.quant_placement_summary().clone();
                     let tokenizer = read_mlt_tokenizer(path.as_ref())?.map(Box::new);
                     let has_tok = tokenizer.is_some();
                     (
@@ -217,6 +242,7 @@ impl DaemonState {
                         tiles,
                         has_tok,
                         backend_str,
+                        quant_placement,
                     )
                 }
                 Err(err) if opts.allow_tile_only => {
@@ -232,12 +258,14 @@ impl DaemonState {
                         tiles,
                         false,
                         ComputeBackend::Cpu.as_str().to_owned(),
+                        QuantPlacementSummary::default(),
                     )
                 }
                 Err(err) => return Err(err),
             };
 
         let stats = runtime.vtm_stats();
+        let fallback_ops = runtime.cuda_cpu_fallback_ops();
         let is_cuda_backend = compute_backend == "cuda";
         let resp = LoadResponse {
             loaded: true,
@@ -249,6 +277,7 @@ impl DaemonState {
             max_context: effective_ctx,
             has_tokenizer,
             compute_backend: compute_backend.clone(),
+            quant_placement: quant_placement.clone(),
         };
 
         let mut guard = self
@@ -268,12 +297,13 @@ impl DaemonState {
                 max_context: effective_ctx,
                 has_tokenizer,
                 compute_backend,
+                quant_placement,
             });
         }
         self.metrics
             .compute_backend_cuda
             .store(is_cuda_backend, Ordering::Relaxed);
-        self.metrics.sync_from_stats(stats);
+        self.metrics.sync_from_stats(stats, fallback_ops);
         Ok(resp)
     }
 
@@ -316,7 +346,10 @@ impl DaemonState {
             return Err(GuardedDecodeError::NoModel);
         };
         if let Ok(res) = catch_unwind(AssertUnwindSafe(|| f(loaded))) {
-            self.metrics.sync_from_stats(loaded.runtime.vtm_stats());
+            self.metrics.sync_from_stats(
+                loaded.runtime.vtm_stats(),
+                loaded.runtime.cuda_cpu_fallback_ops(),
+            );
             Ok(res)
         } else {
             // Panic occurred mid-decode: drop model immediately so corrupted state is never reused.
@@ -460,6 +493,8 @@ struct LoadRequest {
     max_context: Option<usize>,
     #[serde(default)]
     allow_tile_only: bool,
+    #[serde(default)]
+    strict_cuda: bool,
 }
 
 const fn default_vram_mb() -> usize {
@@ -482,6 +517,7 @@ pub struct LoadResponse {
     pub max_context: usize,
     pub has_tokenizer: bool,
     pub compute_backend: String,
+    pub quant_placement: QuantPlacementSummary,
 }
 
 #[derive(Debug, Deserialize)]
@@ -667,6 +703,7 @@ fn handle_models(stream: &mut TcpStream, state: &DaemonState) -> Result<()> {
             "max_context": m.max_context,
             "has_tokenizer": m.has_tokenizer,
             "compute_backend": m.compute_backend,
+            "quant_placement": m.quant_placement,
         })]
     } else {
         Vec::new()
@@ -734,6 +771,11 @@ fn handle_metrics(stream: &mut TcpStream, state: &DaemonState) -> Result<()> {
             "moelith_compute_backend_cuda {}",
             u8::from(state.metrics.compute_backend_cuda.load(Ordering::Relaxed))
         );
+        let _ = writeln!(
+            out,
+            "moelith_cuda_cpu_fallback_ops_total {}",
+            state.metrics.cuda_cpu_fallback_ops.load(Ordering::Relaxed)
+        );
     } else {
         let _ = writeln!(out, "moelith_model_loaded 0");
     }
@@ -769,6 +811,7 @@ fn handle_load(stream: &mut TcpStream, state: &DaemonState, body: &[u8]) -> Resu
             ram_budget_bytes: req.ram_budget_mb.saturating_mul(1024 * 1024),
             max_context: req.max_context,
             allow_tile_only: req.allow_tile_only,
+            strict_cuda: req.strict_cuda,
         },
     ) {
         Ok(resp) => {
@@ -965,16 +1008,15 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &DaemonState, body: &[
             );
         }
 
-        // Prefill phase (with periodic peer-disconnect check).
+        // Prefill phase (with per-token non-blocking peer-disconnect check; skips dead LM head
+        // and final-layer O/FFN on all non-final prompt tokens).
         moe.reset_kv();
         let prefill_start = Instant::now();
-        let mut next_tok = 0u32;
-        for (pos, &tok) in prompt_tokens.iter().enumerate() {
-            if pos > 0 && pos % 4 == 0 && is_peer_disconnected(stream) {
-                return Ok(());
-            }
-            next_tok = moe.forward_token_argmax(tok, pos, 0.0)?;
-        }
+        let Some(mut next_tok) =
+            moe.prefill_tokens(&prompt_tokens, 0, 0.0, |_| !is_peer_disconnected(stream))?
+        else {
+            return Ok(());
+        };
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         state
             .metrics

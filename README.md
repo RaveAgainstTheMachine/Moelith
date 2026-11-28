@@ -5,7 +5,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-> **Status (`v0.6.0` GPU-Resident CUDA Forward Complete):** Moelith is a **working GPU-resident CUDA & hybrid CPU/GPU conversational inference engine** (verified end-to-end on RTX 4090 with `Qwen3-4B-Q4_K_M`: **`103–115 tok/s` decode**, **`140 tok/s` prefill**, **`8.24e-4` KL** vs pinned `llama.cpp` GPU, **`1.94e-12` KL** vs Moelith CPU). `IQ3_S` MoE quant kernels (`v0.6.1`) and `BS2+2` / `TieredKvCache` / AEAD mesh wiring (`v0.7.0`) are staged next.
+> **Status (`v0.6.1` 11-Type Audited CUDA Quant Parity & Prefill Skip Complete):** Moelith is a **working GPU-resident CUDA & hybrid CPU/GPU conversational inference engine** with full 11-type CPU/CUDA quant parity (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ3_S`, `IQ4_XS`, verified against `libggml-base.so` + 7 real 36-layer Tier-1 KL gates at `149/149` clear-margin top-1 agreement; `146.3 tok/s` short-prompt prefill, `100–115 tok/s` decode on RTX 4090 `Qwen3-4B-Q4_K_M`). Chunked batched GPU prefill (`v0.6.2`) and `BS2+2` / `TieredKvCache` / AEAD mesh wiring (`v0.7.0`) are staged next.
 
 ---
 

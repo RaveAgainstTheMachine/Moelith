@@ -114,6 +114,14 @@ unsafe extern "C" {
         rows: usize,
         cols: usize,
     ) -> i32;
+    fn moelith_cpu_dequant_iq3_s_gemv(
+        blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
+    fn moelith_iq3s_grid_ptr() -> *const u32;
     fn moelith_cpu_gemm_f32(
         weights: *const f32,
         x: *const f32,
@@ -655,10 +663,41 @@ pub fn softmax_inplace_f32(logits: &mut [f32]) {
 }
 
 /// GGML tensor type IDs supported by [`gemv_ggml_bytes`].
-pub const SUPPORTED_GEMV_TYPES: &[u32] = &[0, 1, 2, 8, 12, 13, 14, 20, 23, 30];
+pub const SUPPORTED_GEMV_TYPES: &[u32] = &[0, 1, 2, 8, 12, 13, 14, 20, 21, 23, 30];
 
 /// GGML tensor type IDs supported by [`dequant_ggml_row`].
-pub const SUPPORTED_ROW_TYPES: &[u32] = &[0, 1, 8, 12, 14, 30];
+pub const SUPPORTED_ROW_TYPES: &[u32] = &[0, 1, 2, 8, 12, 13, 14, 20, 21, 23, 30];
+
+/// Returns the vendored 512-entry `IQ3_S` codebook table (from `llama.cpp` `ggml/src/ggml-common.h`,
+/// commit `b1b770d90d`, build `12359`, MIT license).
+pub fn iq3s_grid() -> &'static [u32; 512] {
+    // SAFETY: `moelith_iq3s_grid_ptr` returns a static 512-element `uint32_t` array.
+    unsafe { &*moelith_iq3s_grid_ptr().cast::<[u32; 512]>() }
+}
+
+/// Safe wrapper over C11 `IQ3_S` dequantize + GEMV kernel (`110 B / 256 elems`).
+pub fn cpu_dequant_iq3_s_gemv(
+    blocks: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(256) || x.len() != cols || out.len() != rows {
+        return Err(MoelithError::InvalidArg("IQ3_S dimension mismatch".into()));
+    }
+    if blocks.len() < rows * (cols / 256) * 110 {
+        return Err(MoelithError::InvalidArg("IQ3_S buffer too short".into()));
+    }
+    // SAFETY: Bounds verified above.
+    let rc = unsafe {
+        moelith_cpu_dequant_iq3_s_gemv(blocks.as_ptr(), x.as_ptr(), out.as_mut_ptr(), rows, cols)
+    };
+    if rc != 0 {
+        return Err(MoelithError::InvalidArg(format!("cpu_iq3_s rc={rc}")));
+    }
+    Ok(())
+}
 
 /// Human-readable GGML tensor type name for diagnostics and GGUF auditing.
 pub const fn ggml_type_name(ggml_type: u32) -> &'static str {
@@ -786,6 +825,14 @@ pub fn ggml_bytes_per_row(ggml_type: u32, cols: usize) -> Result<usize> {
                 ));
             }
             Ok((cols / 256) * 210)
+        }
+        21 => {
+            if !cols.is_multiple_of(256) {
+                return Err(MoelithError::InvalidArg(
+                    "cols must be multiple of 256".into(),
+                ));
+            }
+            Ok((cols / 256) * 110)
         }
         23 => {
             if !cols.is_multiple_of(256) {
@@ -986,6 +1033,7 @@ pub fn gemv_ggml_bytes_serial(
             }
             Ok(())
         }
+        21 => cpu_dequant_iq3_s_gemv(weights, x, out, rows, cols),
         23 => {
             if !cols.is_multiple_of(256) || weights.len() < rows * (cols / 256) * 136 {
                 return Err(MoelithError::InvalidArg("IQ4_XS buffer mismatch".into()));
@@ -1062,6 +1110,31 @@ pub fn dequant_ggml_row(
             }
             Ok(())
         }
+        2 => {
+            if !cols.is_multiple_of(32) {
+                return Err(MoelithError::InvalidArg(
+                    "Q4_0 cols must be multiple of 32".into(),
+                ));
+            }
+            let bpr = cols / 32;
+            let start = row_idx * bpr * 18;
+            let end = start + bpr * 18;
+            if end > weights.len() {
+                return Err(MoelithError::InvalidArg("Q4_0 row out of bounds".into()));
+            }
+            for b in 0..bpr {
+                let blk = &weights[start + b * 18..start + (b + 1) * 18];
+                let d = fp16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..18];
+                for j in 0..16 {
+                    let q0 = i32::from(qs[j] & 0x0F) - 8;
+                    let q1 = i32::from(qs[j] >> 4) - 8;
+                    out[b * 32 + j] = d * (q0 as f32);
+                    out[b * 32 + j + 16] = d * (q1 as f32);
+                }
+            }
+            Ok(())
+        }
         8 => {
             if !cols.is_multiple_of(32) {
                 return Err(MoelithError::InvalidArg(
@@ -1117,6 +1190,47 @@ pub fn dequant_ggml_row(
             }
             Ok(())
         }
+        13 => {
+            if !cols.is_multiple_of(256) {
+                return Err(MoelithError::InvalidArg(
+                    "Q5_K cols must be multiple of 256".into(),
+                ));
+            }
+            let bpr = cols / 256;
+            let start = row_idx * bpr * 176;
+            let end = start + bpr * 176;
+            if end > weights.len() {
+                return Err(MoelithError::InvalidArg("Q5_K row out of bounds".into()));
+            }
+            for b in 0..bpr {
+                let blk = &weights[start + b * 176..start + (b + 1) * 176];
+                let d = fp16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dmin = fp16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let scales = &blk[4..16];
+                let qh = &blk[16..48];
+                let qs = &blk[48..176];
+                let mut u1: u8 = 1;
+                let mut u2: u8 = 2;
+                for group in 0..4usize {
+                    let (sc1, m1) = get_scale_min_k4(group * 2, scales);
+                    let (sc2, m2) = get_scale_min_k4(group * 2 + 1, scales);
+                    let d1 = d * f32::from(sc1);
+                    let min1 = dmin * f32::from(m1);
+                    let d2 = d * f32::from(sc2);
+                    let min2 = dmin * f32::from(m2);
+                    let ql = &qs[group * 32..(group + 1) * 32];
+                    for l in 0..32 {
+                        let v0 = i32::from(ql[l] & 0x0F) + if (qh[l] & u1) != 0 { 16 } else { 0 };
+                        let v1 = i32::from(ql[l] >> 4) + if (qh[l] & u2) != 0 { 16 } else { 0 };
+                        out[b * 256 + group * 64 + l] = d1 * (v0 as f32) - min1;
+                        out[b * 256 + group * 64 + 32 + l] = d2 * (v1 as f32) - min2;
+                    }
+                    u1 <<= 2;
+                    u2 <<= 2;
+                }
+            }
+            Ok(())
+        }
         14 => {
             if !cols.is_multiple_of(256) {
                 return Err(MoelithError::InvalidArg(
@@ -1154,6 +1268,114 @@ pub fn dequant_ggml_row(
                             d * f32::from(sc_n[is + 4].cast_signed()) * (q3 as f32);
                         out[base + l + 96] =
                             d * f32::from(sc_n[is + 6].cast_signed()) * (q4 as f32);
+                    }
+                }
+            }
+            Ok(())
+        }
+        20 => {
+            const KVALUES_IQ4NL: [i8; 16] = [
+                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+            ];
+            if !cols.is_multiple_of(32) {
+                return Err(MoelithError::InvalidArg(
+                    "IQ4_NL cols must be multiple of 32".into(),
+                ));
+            }
+            let bpr = cols / 32;
+            let start = row_idx * bpr * 18;
+            let end = start + bpr * 18;
+            if end > weights.len() {
+                return Err(MoelithError::InvalidArg("IQ4_NL row out of bounds".into()));
+            }
+            for b in 0..bpr {
+                let blk = &weights[start + b * 18..start + (b + 1) * 18];
+                let d = fp16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..18];
+                for j in 0..16 {
+                    out[b * 32 + j] = d * f32::from(KVALUES_IQ4NL[usize::from(qs[j] & 0x0F)]);
+                    out[b * 32 + j + 16] = d * f32::from(KVALUES_IQ4NL[usize::from(qs[j] >> 4)]);
+                }
+            }
+            Ok(())
+        }
+        21 => {
+            if !cols.is_multiple_of(256) {
+                return Err(MoelithError::InvalidArg(
+                    "IQ3_S cols must be multiple of 256".into(),
+                ));
+            }
+            let bpr = cols / 256;
+            let start = row_idx * bpr * 110;
+            let end = start + bpr * 110;
+            if end > weights.len() {
+                return Err(MoelithError::InvalidArg("IQ3_S row out of bounds".into()));
+            }
+            let grid = iq3s_grid();
+            for b in 0..bpr {
+                let blk = &weights[start + b * 110..start + (b + 1) * 110];
+                let d = fp16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..66];
+                let qh = &blk[66..74];
+                let signs = &blk[74..106];
+                let scales = &blk[106..110];
+                for ib32 in 0..8usize {
+                    let sc = u32::from((scales[ib32 / 2] >> (4 * (ib32 % 2))) & 0x0F);
+                    let dl = d * (1 + 2 * sc) as f32;
+                    let qh_b = qh[ib32];
+                    for l in 0..4usize {
+                        let idx1 = usize::from(qs[8 * ib32 + 2 * l])
+                            | (usize::from((qh_b >> (2 * l)) & 1) << 8);
+                        let idx2 = usize::from(qs[8 * ib32 + 2 * l + 1])
+                            | (usize::from((qh_b >> (2 * l + 1)) & 1) << 8);
+                        let g1 = grid[idx1];
+                        let g2 = grid[idx2];
+                        let sb = signs[4 * ib32 + l];
+                        let base = b * 256 + 32 * ib32 + 8 * l;
+                        for j in 0..4usize {
+                            let b1 = ((g1 >> (8 * j)) & 0xFF) as f32;
+                            let b2 = ((g2 >> (8 * j)) & 0xFF) as f32;
+                            let s1 = if (sb & (1 << j)) != 0 { -dl } else { dl };
+                            let s2 = if (sb & (1 << (j + 4))) != 0 { -dl } else { dl };
+                            out[base + j] = s1 * b1;
+                            out[base + 4 + j] = s2 * b2;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        23 => {
+            const KVALUES_IQ4NL: [i8; 16] = [
+                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+            ];
+            if !cols.is_multiple_of(256) {
+                return Err(MoelithError::InvalidArg(
+                    "IQ4_XS cols must be multiple of 256".into(),
+                ));
+            }
+            let bpr = cols / 256;
+            let start = row_idx * bpr * 136;
+            let end = start + bpr * 136;
+            if end > weights.len() {
+                return Err(MoelithError::InvalidArg("IQ4_XS row out of bounds".into()));
+            }
+            for b in 0..bpr {
+                let blk = &weights[start + b * 136..start + (b + 1) * 136];
+                let d = fp16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+                let scales_l = &blk[4..8];
+                let qs = &blk[8..136];
+                for ib in 0..8usize {
+                    let ls = i32::from((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F)
+                        | (i32::from((scales_h >> (2 * ib)) & 3) << 4);
+                    let dl = d * (ls - 32) as f32;
+                    let q = &qs[ib * 16..(ib + 1) * 16];
+                    for j in 0..16 {
+                        out[b * 256 + ib * 32 + j] =
+                            dl * f32::from(KVALUES_IQ4NL[usize::from(q[j] & 0x0F)]);
+                        out[b * 256 + ib * 32 + j + 16] =
+                            dl * f32::from(KVALUES_IQ4NL[usize::from(q[j] >> 4)]);
                     }
                 }
             }
@@ -1670,5 +1892,153 @@ mod tests {
         gemv_ggml_bytes_serial(12, &q4k_w, &x, &mut out_ser, rows, cols).unwrap();
         gemv_ggml_bytes(12, &q4k_w, &x, &mut out_par, rows, cols).unwrap();
         assert_eq!(out_ser, out_par);
+    }
+
+    #[test]
+    fn cuda_dev_supported_types_are_subset_of_cpu_supported_types() {
+        for &t in cuda_dev::SUPPORTED_CUDA_DEV_GEMV_TYPES {
+            assert!(
+                SUPPORTED_GEMV_TYPES.contains(&t),
+                "SUPPORTED_CUDA_DEV_GEMV_TYPES contains {t} ({}) missing from SUPPORTED_GEMV_TYPES",
+                ggml_type_name(t)
+            );
+            assert!(
+                SUPPORTED_ROW_TYPES.contains(&t),
+                "SUPPORTED_CUDA_DEV_GEMV_TYPES contains {t} ({}) missing from SUPPORTED_ROW_TYPES",
+                ggml_type_name(t)
+            );
+        }
+        assert_eq!(
+            cuda_dev::SUPPORTED_CUDA_DEV_GEMV_TYPES,
+            SUPPORTED_GEMV_TYPES
+        );
+    }
+
+    #[test]
+    fn iq3s_grid_matches_pinned_ggml_sha256() {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let mut hasher = Sha256::new();
+        for &w in iq3s_grid() {
+            hasher.update(w.to_le_bytes());
+        }
+        let mut hex = String::with_capacity(64);
+        for b in hasher.finalize() {
+            let _ = write!(hex, "{b:02x}");
+        }
+        assert_eq!(
+            hex, "bd1af4945a1717c65610b0284e4628b9a1ba3b306fae3a06f6e5f597356e349f",
+            "IQ3_S codebook SHA-256 drifted from llama.cpp b1b770d90d (build 12359)"
+        );
+    }
+
+    #[test]
+    fn all_11_types_match_committed_libggml_golden_vectors_cpu_and_cuda() {
+        let fixture = include_bytes!("../tests/fixtures/ggml_dequant_golden.bin");
+        assert!(fixture.len() >= 12 && &fixture[..8] == b"MLTGLD01");
+        let n_types = u32::from_le_bytes(fixture[8..12].try_into().unwrap()) as usize;
+        assert_eq!(n_types, SUPPORTED_GEMV_TYPES.len());
+
+        let mut off = 12usize;
+        let x: Vec<f32> = (0..256)
+            .map(|i| ((i as f32) * 0.137 - 0.5).sin() * 0.75)
+            .collect();
+
+        for _ in 0..n_types {
+            let ggml_type = u32::from_le_bytes(fixture[off..off + 4].try_into().unwrap());
+            let rows = u32::from_le_bytes(fixture[off + 4..off + 8].try_into().unwrap()) as usize;
+            let cols = u32::from_le_bytes(fixture[off + 8..off + 12].try_into().unwrap()) as usize;
+            let raw_bytes =
+                u32::from_le_bytes(fixture[off + 12..off + 16].try_into().unwrap()) as usize;
+            off += 16;
+
+            let raw = &fixture[off..off + raw_bytes];
+            off += raw_bytes;
+            let exp_bytes = &fixture[off..off + rows * cols * 4];
+            off += rows * cols * 4;
+            let expected: Vec<f32> = exp_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+
+            // 1. Row-by-row dequant parity against libggml-base.so ground truth.
+            let mut row_buf = vec![0.0f32; cols];
+            for r in 0..rows {
+                dequant_ggml_row(ggml_type, raw, r, cols, &mut row_buf).unwrap();
+                for c in 0..cols {
+                    let got = row_buf[c];
+                    let exp = expected[r * cols + c];
+                    let abs_err = (got - exp).abs();
+                    let denom = exp.abs().max(1.0);
+                    assert!(
+                        abs_err / denom < 1e-5,
+                        "dequant_ggml_row mismatch for {} (type={ggml_type}) row={r} col={c}: got={got} exp={exp}",
+                        ggml_type_name(ggml_type)
+                    );
+                }
+            }
+
+            // 2. CPU GEMV parity against FP64 dot over libggml ground truth.
+            let mut ref_gemv = vec![0.0f32; rows];
+            for r in 0..rows {
+                let mut acc = 0.0f64;
+                for c in 0..cols {
+                    acc += f64::from(expected[r * cols + c]) * f64::from(x[c]);
+                }
+                ref_gemv[r] = acc as f32;
+            }
+            let mut cpu_out = vec![0.0f32; rows];
+            gemv_ggml_bytes(ggml_type, raw, &x, &mut cpu_out, rows, cols).unwrap();
+            for r in 0..rows {
+                let abs_err = (cpu_out[r] - ref_gemv[r]).abs();
+                let denom = ref_gemv[r].abs().max(1.0);
+                assert!(
+                    abs_err / denom < 1e-5,
+                    "CPU GEMV mismatch for {} (type={ggml_type}) row={r}: got={} exp={}",
+                    ggml_type_name(ggml_type),
+                    cpu_out[r],
+                    ref_gemv[r]
+                );
+            }
+
+            // 3. CUDA *_dev GEMV parity against libggml ground truth (when compiled with CUDA).
+            if has_cuda_kernels() {
+                let stream = cuda_dev::CudaStreamHandle::default_stream();
+                let mut d_w = cuda_dev::CudaDeviceBuf::<u8>::alloc(raw.len()).unwrap();
+                let mut d_x = cuda_dev::CudaDeviceBuf::<f32>::alloc(cols).unwrap();
+                let mut d_out = cuda_dev::CudaDeviceBuf::<f32>::alloc(rows).unwrap();
+                d_w.copy_from_host(raw, stream).unwrap();
+                d_x.copy_from_host(&x, stream).unwrap();
+                // SAFETY: `d_w` holds `raw` matching `rows * ggml_bytes_per_row(ggml_type, cols)`.
+                unsafe {
+                    cuda_dev::cuda_gemv_ggml_dev(
+                        ggml_type,
+                        d_w.as_ptr().cast(),
+                        &d_x,
+                        &mut d_out,
+                        rows,
+                        cols,
+                        stream,
+                    )
+                    .unwrap();
+                }
+                let mut gpu_out = vec![0.0f32; rows];
+                d_out.copy_to_host(&mut gpu_out, stream).unwrap();
+                for r in 0..rows {
+                    let abs_err = (gpu_out[r] - ref_gemv[r]).abs();
+                    let denom = ref_gemv[r].abs().max(1.0);
+                    assert!(
+                        abs_err / denom < 1e-4,
+                        "CUDA *_dev GEMV mismatch for {} (type={ggml_type}) row={r}: got={} exp={}",
+                        ggml_type_name(ggml_type),
+                        gpu_out[r],
+                        ref_gemv[r]
+                    );
+                }
+            }
+        }
+        assert_eq!(off, fixture.len());
     }
 }

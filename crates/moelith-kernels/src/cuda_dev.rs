@@ -10,7 +10,7 @@ use std::ptr;
 use moelith_core::{MoelithError, Result};
 
 /// GGML tensor type IDs supported directly by device-pointer CUDA GEMV ([`cuda_gemv_ggml_dev`]).
-pub const SUPPORTED_CUDA_DEV_GEMV_TYPES: &[u32] = &[0, 12, 14];
+pub const SUPPORTED_CUDA_DEV_GEMV_TYPES: &[u32] = &[0, 1, 2, 8, 12, 13, 14, 20, 21, 23, 30];
 
 /// Opaque handle to a CUDA stream (`null` = default stream 0).
 #[derive(Debug, Clone, Copy)]
@@ -110,6 +110,70 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
     fn moelith_cuda_dequant_q6_k_gemv_dev(
+        d_blocks: *const u8,
+        d_x: *const f32,
+        d_out: *mut f32,
+        rows: usize,
+        cols: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    fn moelith_cuda_gemv_f16_dev(
+        d_w: *const u16,
+        d_x: *const f32,
+        d_out: *mut f32,
+        rows: usize,
+        cols: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    fn moelith_cuda_gemv_bf16_dev(
+        d_w: *const u16,
+        d_x: *const f32,
+        d_out: *mut f32,
+        rows: usize,
+        cols: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    fn moelith_cuda_dequant_q4_0_gemv_dev(
+        d_blocks: *const u8,
+        d_x: *const f32,
+        d_out: *mut f32,
+        rows: usize,
+        cols: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    fn moelith_cuda_dequant_q8_0_gemv_dev(
+        d_blocks: *const u8,
+        d_x: *const f32,
+        d_out: *mut f32,
+        rows: usize,
+        cols: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    fn moelith_cuda_dequant_q5_k_gemv_dev(
+        d_blocks: *const u8,
+        d_x: *const f32,
+        d_out: *mut f32,
+        rows: usize,
+        cols: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    fn moelith_cuda_dequant_iq4_nl_gemv_dev(
+        d_blocks: *const u8,
+        d_x: *const f32,
+        d_out: *mut f32,
+        rows: usize,
+        cols: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    fn moelith_cuda_dequant_iq3_s_gemv_dev(
+        d_blocks: *const u8,
+        d_x: *const f32,
+        d_out: *mut f32,
+        rows: usize,
+        cols: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    fn moelith_cuda_dequant_iq4_xs_gemv_dev(
         d_blocks: *const u8,
         d_x: *const f32,
         d_out: *mut f32,
@@ -555,11 +619,11 @@ pub fn cuda_axpy_f32_dev(
 }
 
 /// Dispatches warp-parallel device-pointer GEMV for `ggml_type` in [`SUPPORTED_CUDA_DEV_GEMV_TYPES`]
-/// (`F32 = 0`, `Q4_K = 12`, `Q6_K = 14`).
+/// (`F32=0`, `F16=1`, `Q4_0=2`, `Q8_0=8`, `Q4_K=12`, `Q5_K=13`, `Q6_K=14`, `IQ4_NL=20`, `IQ3_S=21`, `IQ4_XS=23`, `BF16=30`).
 ///
 /// # Safety
 /// `d_weights` must point to a valid VRAM weight tensor of size `rows * ggml_bytes_per_row(ggml_type, cols)`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub unsafe fn cuda_gemv_ggml_dev(
     ggml_type: u32,
     d_weights: *const c_void,
@@ -585,8 +649,48 @@ pub unsafe fn cuda_gemv_ggml_dev(
                     stream.as_raw(),
                 )
             },
+            1 => unsafe {
+                moelith_cuda_gemv_f16_dev(
+                    d_weights.cast::<u16>(),
+                    d_x.as_ptr(),
+                    d_out.as_mut_ptr(),
+                    rows,
+                    cols,
+                    stream.as_raw(),
+                )
+            },
+            2 => unsafe {
+                moelith_cuda_dequant_q4_0_gemv_dev(
+                    d_weights.cast::<u8>(),
+                    d_x.as_ptr(),
+                    d_out.as_mut_ptr(),
+                    rows,
+                    cols,
+                    stream.as_raw(),
+                )
+            },
+            8 => unsafe {
+                moelith_cuda_dequant_q8_0_gemv_dev(
+                    d_weights.cast::<u8>(),
+                    d_x.as_ptr(),
+                    d_out.as_mut_ptr(),
+                    rows,
+                    cols,
+                    stream.as_raw(),
+                )
+            },
             12 => unsafe {
                 moelith_cuda_dequant_q4_k_gemv_dev(
+                    d_weights.cast::<u8>(),
+                    d_x.as_ptr(),
+                    d_out.as_mut_ptr(),
+                    rows,
+                    cols,
+                    stream.as_raw(),
+                )
+            },
+            13 => unsafe {
+                moelith_cuda_dequant_q5_k_gemv_dev(
                     d_weights.cast::<u8>(),
                     d_x.as_ptr(),
                     d_out.as_mut_ptr(),
@@ -598,6 +702,46 @@ pub unsafe fn cuda_gemv_ggml_dev(
             14 => unsafe {
                 moelith_cuda_dequant_q6_k_gemv_dev(
                     d_weights.cast::<u8>(),
+                    d_x.as_ptr(),
+                    d_out.as_mut_ptr(),
+                    rows,
+                    cols,
+                    stream.as_raw(),
+                )
+            },
+            20 => unsafe {
+                moelith_cuda_dequant_iq4_nl_gemv_dev(
+                    d_weights.cast::<u8>(),
+                    d_x.as_ptr(),
+                    d_out.as_mut_ptr(),
+                    rows,
+                    cols,
+                    stream.as_raw(),
+                )
+            },
+            21 => unsafe {
+                moelith_cuda_dequant_iq3_s_gemv_dev(
+                    d_weights.cast::<u8>(),
+                    d_x.as_ptr(),
+                    d_out.as_mut_ptr(),
+                    rows,
+                    cols,
+                    stream.as_raw(),
+                )
+            },
+            23 => unsafe {
+                moelith_cuda_dequant_iq4_xs_gemv_dev(
+                    d_weights.cast::<u8>(),
+                    d_x.as_ptr(),
+                    d_out.as_mut_ptr(),
+                    rows,
+                    cols,
+                    stream.as_raw(),
+                )
+            },
+            30 => unsafe {
+                moelith_cuda_gemv_bf16_dev(
+                    d_weights.cast::<u16>(),
                     d_x.as_ptr(),
                     d_out.as_mut_ptr(),
                     rows,

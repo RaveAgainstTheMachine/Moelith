@@ -9,6 +9,7 @@ fn cuda_fail(require_cuda: bool, msg: &str) {
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(moelith_has_cuda)");
+    println!("cargo:rerun-if-changed=kernels/iq3s_grid.h");
     println!("cargo:rerun-if-changed=kernels/cpu/moelith_cpu_kernels.c");
     println!("cargo:rerun-if-changed=kernels/cuda/moelith_cuda_kernels.cu");
     println!("cargo:rerun-if-env-changed=NVCC");

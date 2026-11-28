@@ -1,7 +1,7 @@
 //! Phase 1 Single-Token `MoE` Forward Pass orchestrating `moelith-vtm`, `moelith-router`,
 //! `moelith-kv`, and `moelith-kernels` over RFC-0001 `.mlt` containers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use moelith_core::{MemoryTier, MoelithError, Result, SliceKind, TileId};
@@ -13,7 +13,7 @@ use moelith_kernels::cuda_dev::{
 };
 use moelith_kernels::{
     bytes_as_f32_cow, cpu_gqa_attention_f32, cpu_rms_norm_f32, cpu_silu_mul_f32, dequant_ggml_row,
-    gemm_ggml_bytes, gemv_ggml_bytes, has_cuda_kernels, softmax_inplace_f32,
+    gemm_ggml_bytes, gemv_ggml_bytes, ggml_type_name, has_cuda_kernels, softmax_inplace_f32,
 };
 use moelith_kv::LayerKvCache;
 use moelith_router::{
@@ -21,6 +21,7 @@ use moelith_router::{
     select_experts_with_cache_bias, train_rank_r_probe,
 };
 use moelith_vtm::{ResidencyState, VirtualTensorPager, VtmConfig, VtmEngine, VtmStats};
+use serde::{Deserialize, Serialize};
 
 use crate::backend::ComputeBackend;
 use crate::coalesce::{ComputePlacement, coalesce_expert_assignments};
@@ -164,6 +165,69 @@ impl RopeTable {
     }
 }
 
+/// Per-`ggml_type` execution placement summary computed at model load time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantTypePlacement {
+    pub ggml_type: u32,
+    pub type_name: String,
+    pub tensor_count: usize,
+    /// `"cuda"`, `"cpu"`, or `"cpu_fallback"`.
+    pub placement: String,
+}
+
+/// Aggregated quant placement diagnostics across all model weight tensors.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantPlacementSummary {
+    pub entries: Vec<QuantTypePlacement>,
+    pub has_cpu_fallback: bool,
+}
+
+impl QuantPlacementSummary {
+    pub fn from_manifest(manifest: &MltManifest, backend: ComputeBackend) -> Self {
+        let mut counts: BTreeMap<(u32, &'static str), usize> = BTreeMap::new();
+        let mut has_cpu_fallback = false;
+
+        for tile in &manifest.tiles {
+            for t in &tile.tensors {
+                let placement = if backend == ComputeBackend::Cpu {
+                    "cpu"
+                } else {
+                    let is_norm = t.name.ends_with("norm.weight");
+                    let gpu_ok = if is_norm {
+                        t.ggml_type == 0
+                    } else {
+                        SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&t.ggml_type)
+                    };
+                    if gpu_ok {
+                        "cuda"
+                    } else {
+                        has_cpu_fallback = true;
+                        "cpu_fallback"
+                    }
+                };
+                *counts.entry((t.ggml_type, placement)).or_insert(0) += 1;
+            }
+        }
+
+        let entries = counts
+            .into_iter()
+            .map(
+                |((ggml_type, placement), tensor_count)| QuantTypePlacement {
+                    ggml_type,
+                    type_name: ggml_type_name(ggml_type).to_owned(),
+                    tensor_count,
+                    placement: placement.to_owned(),
+                },
+            )
+            .collect();
+
+        Self {
+            entries,
+            has_cpu_fallback,
+        }
+    }
+}
+
 /// Full single-token `MoE` transformer forward engine backed by 3-tier `VtmEngine`.
 #[derive(Debug)]
 pub struct MoeForwardEngine {
@@ -179,6 +243,8 @@ pub struct MoeForwardEngine {
     promote_hot_to_vram: bool,
     probe_bank: Option<ProbeBank>,
     lookahead_stats: LookaheadRecallStats,
+    quant_placement: QuantPlacementSummary,
+    cuda_cpu_fallback_ops: u64,
 }
 
 impl MoeForwardEngine {
@@ -188,11 +254,26 @@ impl MoeForwardEngine {
     }
 
     /// Opens a `.mlt` model with an explicit [`ComputeBackend`] (`Auto`, `Cpu`, or `Cuda`).
+    /// Respects `MOELITH_CUDA_STRICT=1` if set in the environment.
     pub fn open_with_backend(
         path: impl AsRef<Path>,
         vtm_cfg: VtmConfig,
         max_seq_len: usize,
         backend: ComputeBackend,
+    ) -> Result<Self> {
+        let env_strict = std::env::var("MOELITH_CUDA_STRICT")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        Self::open_with_options(path, vtm_cfg, max_seq_len, backend, env_strict)
+    }
+
+    /// Opens a `.mlt` model with an explicit [`ComputeBackend`] and optional `strict_cuda` gate
+    /// (refusing to load if any weight tensor requires CPU fallback under CUDA).
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        vtm_cfg: VtmConfig,
+        max_seq_len: usize,
+        backend: ComputeBackend,
+        strict_cuda: bool,
     ) -> Result<Self> {
         let vtm = VtmEngine::open(path.as_ref(), vtm_cfg)?;
         let active_backend = backend.resolve(has_cuda_kernels(), vtm.stats().cuda_active)?;
@@ -256,6 +337,21 @@ impl MoeForwardEngine {
             None
         };
 
+        let quant_placement = QuantPlacementSummary::from_manifest(&manifest, active_backend);
+        if active_backend == ComputeBackend::Cuda && strict_cuda && quant_placement.has_cpu_fallback
+        {
+            let fallback_types: Vec<String> = quant_placement
+                .entries
+                .iter()
+                .filter(|e| e.placement == "cpu_fallback")
+                .map(|e| format!("{}({})x{}", e.type_name, e.ggml_type, e.tensor_count))
+                .collect();
+            return Err(MoelithError::Unsupported(format!(
+                "strict_cuda enabled: refusing load due to cpu_fallback tensor types: {}",
+                fallback_types.join(", ")
+            )));
+        }
+
         let scratch = ScratchBuffers::new(&manifest);
         let promote_hot_to_vram = vtm.stats().cuda_active;
 
@@ -272,11 +368,21 @@ impl MoeForwardEngine {
             promote_hot_to_vram,
             probe_bank,
             lookahead_stats: LookaheadRecallStats::default(),
+            quant_placement,
+            cuda_cpu_fallback_ops: 0,
         })
     }
 
     pub const fn active_backend(&self) -> ComputeBackend {
         self.active_backend
+    }
+
+    pub const fn quant_placement_summary(&self) -> &QuantPlacementSummary {
+        &self.quant_placement
+    }
+
+    pub const fn cuda_cpu_fallback_ops(&self) -> u64 {
+        self.cuda_cpu_fallback_ops
     }
 
     pub const fn max_seq_len(&self) -> usize {
@@ -405,10 +511,59 @@ impl MoeForwardEngine {
         cache_bias_eps: f32,
     ) -> Result<u32> {
         if self.active_backend == ComputeBackend::Cuda {
-            return self.forward_token_cuda(token_id, pos, cache_bias_eps, false);
+            return self.forward_token_cuda(token_id, pos, cache_bias_eps, false, true);
         }
         let logits = self.forward_token(token_id, pos, cache_bias_eps)?;
         Ok(argmax_token(logits).unwrap_or(0))
+    }
+
+    /// Prefills a prompt slice `tokens` starting at `start_pos`, skipping final `RMSNorm` + LM Head
+    /// (and the dead final-layer attention-output/FFN/MoE work after KV write) for all intermediate
+    /// tokens `0..tokens.len()-1`, then computing the greedy argmax token ID on the final token.
+    ///
+    /// `on_token(pos)` is called before each token; returning `false` cancels prefill cleanly and
+    /// returns `Ok(None)`.
+    pub fn prefill_tokens(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        cache_bias_eps: f32,
+        mut on_token: impl FnMut(usize) -> bool,
+    ) -> Result<Option<u32>> {
+        if tokens.is_empty() {
+            return Err(MoelithError::InvalidArg(
+                "prefill_tokens requires at least one token".into(),
+            ));
+        }
+        let end_pos = start_pos
+            .checked_add(tokens.len())
+            .ok_or_else(|| MoelithError::InvalidArg("prefill_tokens position overflow".into()))?;
+        if end_pos > self.max_seq_len {
+            return Err(MoelithError::InvalidArg(format!(
+                "prefill length {end_pos} exceeds max_seq_len {}",
+                self.max_seq_len
+            )));
+        }
+
+        let last_idx = tokens.len() - 1;
+        let mut next_tok = 0u32;
+        for (idx, &tok) in tokens.iter().enumerate() {
+            let pos = start_pos + idx;
+            if !on_token(pos) {
+                return Ok(None);
+            }
+            let compute_lm_head = idx == last_idx;
+            if self.active_backend == ComputeBackend::Cuda {
+                next_tok =
+                    self.forward_token_cuda(tok, pos, cache_bias_eps, false, compute_lm_head)?;
+            } else {
+                let _ = self.forward_token_cpu_inner(tok, pos, cache_bias_eps, compute_lm_head)?;
+                if compute_lm_head {
+                    next_tok = argmax_token(&self.scratch.logits).unwrap_or(0);
+                }
+            }
+        }
+        Ok(Some(next_tok))
     }
 
     /// Executes one full autoregressive `MoE` forward pass for `token_id` at sequence `pos`
@@ -420,17 +575,18 @@ impl MoeForwardEngine {
         cache_bias_eps: f32,
     ) -> Result<&[f32]> {
         if self.active_backend == ComputeBackend::Cuda {
-            let _ = self.forward_token_cuda(token_id, pos, cache_bias_eps, true)?;
+            let _ = self.forward_token_cuda(token_id, pos, cache_bias_eps, true, true)?;
             return Ok(&self.scratch.logits);
         }
-        self.forward_token_cpu(token_id, pos, cache_bias_eps)
+        self.forward_token_cpu_inner(token_id, pos, cache_bias_eps, true)
     }
 
-    fn forward_token_cpu(
+    fn forward_token_cpu_inner(
         &mut self,
         token_id: u32,
         pos: usize,
         cache_bias_eps: f32,
+        compute_lm_head: bool,
     ) -> Result<&[f32]> {
         let vocab = self.manifest.vocab_size as usize;
         if (token_id as usize) >= vocab {
@@ -457,7 +613,12 @@ impl MoeForwardEngine {
         // 2. Transformer layers (Dense Attention + Sparse Top-K MoE).
         let n_layers = self.manifest.layer_count;
         for layer_id in 0..n_layers {
-            self.run_layer(layer_id, pos, cache_bias_eps)?;
+            let kv_only = !compute_lm_head && layer_id + 1 == n_layers;
+            self.run_layer_inner(layer_id, pos, cache_bias_eps, kv_only)?;
+        }
+
+        if !compute_lm_head {
+            return Ok(&self.scratch.logits);
         }
 
         // 3. Final RMSNorm + LM Head projection (falls back to tied `token_embd.weight` if `output.weight` absent).
@@ -918,8 +1079,18 @@ impl MoeForwardEngine {
         })
     }
 
-    #[allow(clippy::too_many_lines, clippy::similar_names)]
     fn run_layer(&mut self, layer_id: u16, pos: usize, cache_bias_eps: f32) -> Result<()> {
+        self.run_layer_inner(layer_id, pos, cache_bias_eps, false)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn run_layer_inner(
+        &mut self,
+        layer_id: u16,
+        pos: usize,
+        cache_bias_eps: f32,
+        kv_only: bool,
+    ) -> Result<()> {
         let dense_tid = TileId::new(layer_id, TileId::DENSE_EXPERT, SliceKind::Dense);
         let h = self.manifest.hidden_size as usize;
         let q_heads = self.manifest.head_count as usize;
@@ -1033,6 +1204,9 @@ impl MoeForwardEngine {
 
             let kv = &mut self.kv_caches[layer_id as usize];
             kv.write(pos, &self.scratch.k, &self.scratch.v)?;
+            if kv_only {
+                return Ok(Vec::new());
+            }
             cpu_gqa_attention_f32(
                 &self.scratch.q,
                 kv.k_active(),
@@ -1225,6 +1399,7 @@ impl MoeForwardEngine {
         pos: usize,
         cache_bias_eps: f32,
         copy_logits_to_host: bool,
+        compute_lm_head: bool,
     ) -> Result<u32> {
         let vocab = self.manifest.vocab_size as usize;
         let h = self.manifest.hidden_size as usize;
@@ -1262,7 +1437,12 @@ impl MoeForwardEngine {
         // 2. Transformer layers (GPU-resident via VramTileLease, seamless Tier-1 CPU fallback).
         let n_layers = self.manifest.layer_count;
         for layer_id in 0..n_layers {
-            self.run_layer_cuda(layer_id, pos, cache_bias_eps)?;
+            let kv_only = !compute_lm_head && layer_id + 1 == n_layers;
+            self.run_layer_cuda(layer_id, pos, cache_bias_eps, kv_only)?;
+        }
+
+        if !compute_lm_head {
+            return Ok(0);
         }
 
         // 3. Final RMSNorm + LM Head projection on GPU (if global_tid fits in VRAM & quant supported).
@@ -1321,6 +1501,7 @@ impl MoeForwardEngine {
         }
 
         // Hybrid fallback: global_tid didn't fit in VRAM or uses non-CUDA-dev quant -> CPU LM head.
+        self.cuda_cpu_fallback_ops = self.cuda_cpu_fallback_ops.saturating_add(1);
         {
             // SAFETY: `self.vtm.cuda_stream()` is a valid live CUDA stream (or null).
             let stream = unsafe { CudaStreamHandle::from_raw(self.vtm.cuda_stream()) };
@@ -1352,7 +1533,13 @@ impl MoeForwardEngine {
     }
 
     #[allow(clippy::too_many_lines, clippy::similar_names)]
-    fn run_layer_cuda(&mut self, layer_id: u16, pos: usize, cache_bias_eps: f32) -> Result<()> {
+    fn run_layer_cuda(
+        &mut self,
+        layer_id: u16,
+        pos: usize,
+        cache_bias_eps: f32,
+        kv_only: bool,
+    ) -> Result<()> {
         let h = self.manifest.hidden_size as usize;
         let q_heads = self.manifest.head_count as usize;
         let kv_heads = self.manifest.head_count_kv as usize;
@@ -1429,6 +1616,7 @@ impl MoeForwardEngine {
 
         if !all_gpu_supported {
             // Hybrid fallback for unsupported quant types: sync hidden to host, run CPU layer, sync back.
+            self.cuda_cpu_fallback_ops = self.cuda_cpu_fallback_ops.saturating_add(1);
             // SAFETY: `self.vtm.cuda_stream()` is a valid live CUDA stream (or null).
             let st = unsafe { CudaStreamHandle::from_raw(self.vtm.cuda_stream()) };
             {
@@ -1438,8 +1626,8 @@ impl MoeForwardEngine {
                     .ok_or_else(|| MoelithError::Unsupported("CUDA state missing".into()))?;
                 gpu.d_hidden.copy_to_host(&mut self.scratch.hidden, st)?;
             }
-            self.run_layer(layer_id, pos, cache_bias_eps)?;
-            {
+            self.run_layer_inner(layer_id, pos, cache_bias_eps, kv_only)?;
+            if !kv_only {
                 let gpu = self
                     .cuda_state
                     .as_mut()
@@ -1566,6 +1754,9 @@ impl MoeForwardEngine {
             )?;
 
             let seq_len = gpu.write_kv_from_scratch(layer_id as usize, pos, stream)?;
+            if kv_only {
+                return Ok(());
+            }
             cuda_gqa_attention_f32_dev(
                 &gpu.d_q,
                 &gpu.d_k_caches[layer_id as usize],
@@ -1789,6 +1980,7 @@ impl MoeForwardEngine {
             }
 
             // Hybrid Tier-1 CPU fallback when VRAM is full/pinned or quant unsupported on GPU.
+            self.cuda_cpu_fallback_ops = self.cuda_cpu_fallback_ops.saturating_add(1);
             // SAFETY: `self.vtm.cuda_stream()` is a valid live CUDA stream (or null).
             let st = unsafe { CudaStreamHandle::from_raw(self.vtm.cuda_stream()) };
             if !synced_normed_to_host {

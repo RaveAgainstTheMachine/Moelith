@@ -21,6 +21,7 @@
 !crates/moelith-format/tests/fixtures/qwen3_vocab_only.gguf
 *.safetensors
 *.bin
+!crates/moelith-kernels/tests/fixtures/ggml_dequant_golden.bin
 *.pt
 *.pth
 *.trace

@@ -3,6 +3,18 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
+#include "../iq3s_grid.h"
+
+__constant__ uint32_t d_iq3s_grid[512] = {
+    MOELITH_IQ3S_GRID_INIT
+};
+
+__constant__ int8_t d_kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
 
 __global__ void rms_norm_f32_kernel(
     const float *x,
@@ -610,6 +622,324 @@ __global__ void dequant_q6_k_gemv_warp_kernel(
     }
 }
 
+/* 1 warp (32 lanes) per output row; F16 dense GEMV. */
+__global__ void gemv_f16_warp_kernel(
+    const uint16_t *w,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    unsigned int warp_id = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    size_t r = (size_t)blockIdx.x * 4u + warp_id;
+    if (r >= rows) return;
+
+    const uint16_t *row = w + r * cols;
+    float acc = 0.0f;
+    for (size_t c = lane; c < cols; c += 32u) {
+        __half h;
+        uint16_t bits = row[c];
+        memcpy(&h, &bits, sizeof(__half));
+        acc = fmaf(__half2float(h), x[c], acc);
+    }
+    acc = warp_reduce_sum_f32(acc);
+    if (lane == 0u) {
+        out[r] = acc;
+    }
+}
+
+/* 1 warp (32 lanes) per output row; BF16 dense GEMV. */
+__global__ void gemv_bf16_warp_kernel(
+    const uint16_t *w,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    unsigned int warp_id = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    size_t r = (size_t)blockIdx.x * 4u + warp_id;
+    if (r >= rows) return;
+
+    const uint16_t *row = w + r * cols;
+    float acc = 0.0f;
+    for (size_t c = lane; c < cols; c += 32u) {
+        uint32_t bits = ((uint32_t)row[c]) << 16;
+        float fv;
+        memcpy(&fv, &bits, sizeof(float));
+        acc = fmaf(fv, x[c], acc);
+    }
+    acc = warp_reduce_sum_f32(acc);
+    if (lane == 0u) {
+        out[r] = acc;
+    }
+}
+
+/* 1 warp (32 lanes) per output row; Q4_0 (18B / 32 elems). */
+__global__ void dequant_q4_0_gemv_warp_kernel(
+    const uint8_t *blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    unsigned int warp_id = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    size_t r = (size_t)blockIdx.x * 4u + warp_id;
+    if (r >= rows) return;
+
+    size_t bpr = cols / 32u;
+    const uint8_t *row_ptr = blocks + r * bpr * 18u;
+    unsigned int j = lane & 15u;
+    unsigned int hi = lane >> 4; /* 0 for 0..15, 1 for 16..31 */
+
+    float acc = 0.0f;
+    for (size_t b = 0; b < bpr; ++b) {
+        const uint8_t *blk = row_ptr + b * 18u;
+        __half dh;
+        memcpy(&dh, blk, sizeof(__half));
+        float d = __half2float(dh);
+        uint8_t qbyte = blk[2u + j];
+        int qv = hi ? (int)(qbyte >> 4) : (int)(qbyte & 0x0Fu);
+        float w = d * (float)(qv - 8);
+        acc = fmaf(w, x[b * 32u + lane], acc);
+    }
+    acc = warp_reduce_sum_f32(acc);
+    if (lane == 0u) {
+        out[r] = acc;
+    }
+}
+
+/* 1 warp (32 lanes) per output row; Q8_0 (34B / 32 elems). */
+__global__ void dequant_q8_0_gemv_warp_kernel(
+    const uint8_t *blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    unsigned int warp_id = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    size_t r = (size_t)blockIdx.x * 4u + warp_id;
+    if (r >= rows) return;
+
+    size_t bpr = cols / 32u;
+    const uint8_t *row_ptr = blocks + r * bpr * 34u;
+
+    float acc = 0.0f;
+    for (size_t b = 0; b < bpr; ++b) {
+        const uint8_t *blk = row_ptr + b * 34u;
+        __half dh;
+        memcpy(&dh, blk, sizeof(__half));
+        float d = __half2float(dh);
+        int8_t qs = (int8_t)blk[2u + lane];
+        acc = fmaf(d * (float)qs, x[b * 32u + lane], acc);
+    }
+    acc = warp_reduce_sum_f32(acc);
+    if (lane == 0u) {
+        out[r] = acc;
+    }
+}
+
+/* 1 warp (32 lanes) per output row; Q5_K (176B / 256 elems). */
+__global__ void dequant_q5_k_gemv_warp_kernel(
+    const uint8_t *blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    unsigned int warp_id = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    size_t r = (size_t)blockIdx.x * 4u + warp_id;
+    if (r >= rows) return;
+
+    size_t bpr = cols / 256u;
+    const uint8_t *row_ptr = blocks + r * bpr * 176u;
+
+    float acc = 0.0f;
+    for (size_t b = 0; b < bpr; ++b) {
+        const uint8_t *blk = row_ptr + b * 176u;
+        __half dh, dminh;
+        memcpy(&dh, blk, sizeof(__half));
+        memcpy(&dminh, blk + 2u, sizeof(__half));
+        float d = __half2float(dh);
+        float dmin = __half2float(dminh);
+        const uint8_t *scales = blk + 4u;
+        const uint8_t *qh = blk + 16u;
+        const uint8_t *qs = blk + 48u;
+        const float *xb = x + b * 256u;
+
+        uint8_t qh_l = qh[lane];
+        int is = 0;
+        uint8_t u1 = 1u;
+        uint8_t u2 = 2u;
+        size_t x_off = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc1, m1, sc2, m2;
+            cuda_get_scale_min_k4(is, scales, &sc1, &m1);
+            cuda_get_scale_min_k4(is + 1, scales, &sc2, &m2);
+            float d1 = d * (float)sc1;
+            float min1 = dmin * (float)m1;
+            float d2 = d * (float)sc2;
+            float min2 = dmin * (float)m2;
+            uint8_t ql = qs[(j / 2) + (int)lane];
+
+            int v0 = (int)(ql & 0x0Fu) + ((qh_l & u1) ? 16 : 0);
+            int v1 = (int)(ql >> 4) + ((qh_l & u2) ? 16 : 0);
+            float w1 = fmaf(d1, (float)v0, -min1);
+            float w2 = fmaf(d2, (float)v1, -min2);
+            acc = fmaf(w1, xb[x_off + lane], acc);
+            acc = fmaf(w2, xb[x_off + 32u + lane], acc);
+            x_off += 64u;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    acc = warp_reduce_sum_f32(acc);
+    if (lane == 0u) {
+        out[r] = acc;
+    }
+}
+
+/* 1 warp (32 lanes) per output row; IQ4_NL (18B / 32 elems). */
+__global__ void dequant_iq4_nl_gemv_warp_kernel(
+    const uint8_t *blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    unsigned int warp_id = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    size_t r = (size_t)blockIdx.x * 4u + warp_id;
+    if (r >= rows) return;
+
+    size_t bpr = cols / 32u;
+    const uint8_t *row_ptr = blocks + r * bpr * 18u;
+    unsigned int j = lane & 15u;
+    unsigned int hi = lane >> 4;
+
+    float acc = 0.0f;
+    for (size_t b = 0; b < bpr; ++b) {
+        const uint8_t *blk = row_ptr + b * 18u;
+        __half dh;
+        memcpy(&dh, blk, sizeof(__half));
+        float d = __half2float(dh);
+        uint8_t qbyte = blk[2u + j];
+        unsigned int qidx = hi ? (unsigned int)(qbyte >> 4) : (unsigned int)(qbyte & 0x0Fu);
+        float w = d * (float)d_kvalues_iq4nl[qidx];
+        acc = fmaf(w, x[b * 32u + lane], acc);
+    }
+    acc = warp_reduce_sum_f32(acc);
+    if (lane == 0u) {
+        out[r] = acc;
+    }
+}
+
+/* 1 warp (32 lanes) per output row; IQ4_XS (136B / 256 elems). */
+__global__ void dequant_iq4_xs_gemv_warp_kernel(
+    const uint8_t *blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    unsigned int warp_id = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    size_t r = (size_t)blockIdx.x * 4u + warp_id;
+    if (r >= rows) return;
+
+    size_t bpr = cols / 256u;
+    const uint8_t *row_ptr = blocks + r * bpr * 136u;
+    unsigned int j = lane & 15u;
+    unsigned int hi = lane >> 4;
+
+    float acc = 0.0f;
+    for (size_t b = 0; b < bpr; ++b) {
+        const uint8_t *blk = row_ptr + b * 136u;
+        __half dh;
+        memcpy(&dh, blk, sizeof(__half));
+        float d = __half2float(dh);
+        uint16_t scales_h = (uint16_t)blk[2u] | ((uint16_t)blk[3u] << 8);
+        const uint8_t *scales_l = blk + 4u;
+        const uint8_t *qs = blk + 8u;
+        const float *xb = x + b * 256u;
+
+        for (unsigned int ib = 0; ib < 8u; ++ib) {
+            int ls = (int)(((scales_l[ib >> 1] >> (4u * (ib & 1u))) & 0x0Fu)
+                         | (((scales_h >> (2u * ib)) & 3u) << 4));
+            float dl = d * (float)(ls - 32);
+            uint8_t qbyte = qs[ib * 16u + j];
+            unsigned int qidx = hi ? (unsigned int)(qbyte >> 4) : (unsigned int)(qbyte & 0x0Fu);
+            acc = fmaf(dl * (float)d_kvalues_iq4nl[qidx], xb[ib * 32u + lane], acc);
+        }
+    }
+    acc = warp_reduce_sum_f32(acc);
+    if (lane == 0u) {
+        out[r] = acc;
+    }
+}
+
+/* 1 warp (32 lanes) per output row; IQ3_S (110B / 256 elems, 8 elems per lane). */
+__global__ void dequant_iq3_s_gemv_warp_kernel(
+    const uint8_t *blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    unsigned int warp_id = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    size_t r = (size_t)blockIdx.x * 4u + warp_id;
+    if (r >= rows) return;
+
+    size_t bpr = cols / 256u;
+    const uint8_t *row_ptr = blocks + r * bpr * 110u;
+    unsigned int ib32 = lane >> 2;
+    unsigned int l = lane & 3u;
+
+    float acc = 0.0f;
+    for (size_t b = 0; b < bpr; ++b) {
+        const uint8_t *blk = row_ptr + b * 110u;
+        __half dh;
+        memcpy(&dh, blk, sizeof(__half));
+        float d = __half2float(dh);
+        const uint8_t *qs = blk + 2u;
+        const uint8_t *qh = blk + 66u;
+        const uint8_t *signs = blk + 74u;
+        const uint8_t *scales = blk + 106u;
+        const float *x8 = x + b * 256u + lane * 8u;
+
+        unsigned int sc = (unsigned int)((scales[ib32 >> 1] >> (4u * (ib32 & 1u))) & 0x0Fu);
+        float dl = d * (float)(1u + 2u * sc);
+        uint8_t qh_b = qh[ib32];
+        uint32_t idx1 = (uint32_t)qs[8u * ib32 + 2u * l]
+                      | (((uint32_t)(qh_b >> (2u * l)) & 1u) << 8);
+        uint32_t idx2 = (uint32_t)qs[8u * ib32 + 2u * l + 1u]
+                      | (((uint32_t)(qh_b >> (2u * l + 1u)) & 1u) << 8);
+        uint32_t g1 = d_iq3s_grid[idx1];
+        uint32_t g2 = d_iq3s_grid[idx2];
+        uint8_t sb = signs[lane];
+
+        #pragma unroll
+        for (unsigned int j = 0; j < 4u; ++j) {
+            float b1 = (float)((g1 >> (8u * j)) & 0xFFu);
+            float b2 = (float)((g2 >> (8u * j)) & 0xFFu);
+            float s1 = (sb & (1u << j)) ? -dl : dl;
+            float s2 = (sb & (1u << (j + 4u))) ? -dl : dl;
+            acc = fmaf(s1 * b1, x8[j], acc);
+            acc = fmaf(s2 * b2, x8[j + 4u], acc);
+        }
+    }
+    acc = warp_reduce_sum_f32(acc);
+    if (lane == 0u) {
+        out[r] = acc;
+    }
+}
+
 /* Single-token GQA decode attention: 1 block (128 threads) per query head, online softmax. */
 __global__ void gqa_attention_f32_kernel(
     const float *q,
@@ -877,6 +1207,130 @@ int32_t moelith_cuda_dequant_q6_k_gemv_dev(
     if (!d_blocks || !d_x || !d_out || rows == 0 || cols == 0 || (cols % 256u) != 0) return 1;
     unsigned int grid = (unsigned int)((rows + 3u) / 4u);
     dequant_q6_k_gemv_warp_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        d_blocks, d_x, d_out, rows, cols
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_gemv_f16_dev(
+    const uint16_t *d_w,
+    const float *d_x,
+    float *d_out,
+    size_t rows,
+    size_t cols,
+    void *stream
+) {
+    if (!d_w || !d_x || !d_out || rows == 0 || cols == 0) return 1;
+    unsigned int grid = (unsigned int)((rows + 3u) / 4u);
+    gemv_f16_warp_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(d_w, d_x, d_out, rows, cols);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_gemv_bf16_dev(
+    const uint16_t *d_w,
+    const float *d_x,
+    float *d_out,
+    size_t rows,
+    size_t cols,
+    void *stream
+) {
+    if (!d_w || !d_x || !d_out || rows == 0 || cols == 0) return 1;
+    unsigned int grid = (unsigned int)((rows + 3u) / 4u);
+    gemv_bf16_warp_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(d_w, d_x, d_out, rows, cols);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_dequant_q4_0_gemv_dev(
+    const uint8_t *d_blocks,
+    const float *d_x,
+    float *d_out,
+    size_t rows,
+    size_t cols,
+    void *stream
+) {
+    if (!d_blocks || !d_x || !d_out || rows == 0 || cols == 0 || (cols % 32u) != 0) return 1;
+    unsigned int grid = (unsigned int)((rows + 3u) / 4u);
+    dequant_q4_0_gemv_warp_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        d_blocks, d_x, d_out, rows, cols
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_dequant_q8_0_gemv_dev(
+    const uint8_t *d_blocks,
+    const float *d_x,
+    float *d_out,
+    size_t rows,
+    size_t cols,
+    void *stream
+) {
+    if (!d_blocks || !d_x || !d_out || rows == 0 || cols == 0 || (cols % 32u) != 0) return 1;
+    unsigned int grid = (unsigned int)((rows + 3u) / 4u);
+    dequant_q8_0_gemv_warp_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        d_blocks, d_x, d_out, rows, cols
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_dequant_q5_k_gemv_dev(
+    const uint8_t *d_blocks,
+    const float *d_x,
+    float *d_out,
+    size_t rows,
+    size_t cols,
+    void *stream
+) {
+    if (!d_blocks || !d_x || !d_out || rows == 0 || cols == 0 || (cols % 256u) != 0) return 1;
+    unsigned int grid = (unsigned int)((rows + 3u) / 4u);
+    dequant_q5_k_gemv_warp_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        d_blocks, d_x, d_out, rows, cols
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_dequant_iq4_nl_gemv_dev(
+    const uint8_t *d_blocks,
+    const float *d_x,
+    float *d_out,
+    size_t rows,
+    size_t cols,
+    void *stream
+) {
+    if (!d_blocks || !d_x || !d_out || rows == 0 || cols == 0 || (cols % 32u) != 0) return 1;
+    unsigned int grid = (unsigned int)((rows + 3u) / 4u);
+    dequant_iq4_nl_gemv_warp_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        d_blocks, d_x, d_out, rows, cols
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_dequant_iq3_s_gemv_dev(
+    const uint8_t *d_blocks,
+    const float *d_x,
+    float *d_out,
+    size_t rows,
+    size_t cols,
+    void *stream
+) {
+    if (!d_blocks || !d_x || !d_out || rows == 0 || cols == 0 || (cols % 256u) != 0) return 1;
+    unsigned int grid = (unsigned int)((rows + 3u) / 4u);
+    dequant_iq3_s_gemv_warp_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        d_blocks, d_x, d_out, rows, cols
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_dequant_iq4_xs_gemv_dev(
+    const uint8_t *d_blocks,
+    const float *d_x,
+    float *d_out,
+    size_t rows,
+    size_t cols,
+    void *stream
+) {
+    if (!d_blocks || !d_x || !d_out || rows == 0 || cols == 0 || (cols % 256u) != 0) return 1;
+    unsigned int grid = (unsigned int)((rows + 3u) / 4u);
+    dequant_iq4_xs_gemv_warp_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
         d_blocks, d_x, d_out, rows, cols
     );
     return (cudaGetLastError() == cudaSuccess) ? 0 : 3;

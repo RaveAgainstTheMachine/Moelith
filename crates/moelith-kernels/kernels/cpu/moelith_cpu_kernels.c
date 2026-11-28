@@ -3,6 +3,16 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "../iq3s_grid.h"
+
+static const uint32_t K_IQ3S_GRID[512] = {
+    MOELITH_IQ3S_GRID_INIT
+};
+
+const uint32_t *moelith_iq3s_grid_ptr(void) {
+    return K_IQ3S_GRID;
+}
+
 /* IEEE-754 binary16 -> binary32 conversion (bit-exact, no libm dependency). */
 static inline float fp16_to_f32(uint16_t h) {
     uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
@@ -548,6 +558,61 @@ int32_t moelith_cpu_dequant_iq4_xs_gemv(
                     sub_dot += (double)KVALUES_IQ4NL[q[j] >> 4] * (double)xib[j + 16u];
                 }
                 acc += dl * sub_dot;
+            }
+        }
+        out[r] = (float)acc;
+    }
+    return 0;
+}
+
+/* Exact GGML IQ3_S super-block (110 bytes per 256 elements: fp16 d, qs[64], qh[8], signs[32], scales[4]). */
+int32_t moelith_cpu_dequant_iq3_s_gemv(
+    const uint8_t *blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    if (!blocks || !x || !out || rows == 0 || cols == 0 || (cols % 256u) != 0) {
+        return 1;
+    }
+    size_t bpr = cols / 256u;
+    size_t row_stride = bpr * 110u;
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t *row_ptr = blocks + r * row_stride;
+        double acc = 0.0;
+        for (size_t b = 0; b < bpr; ++b) {
+            const uint8_t *blk = row_ptr + b * 110u;
+            uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+            double d = (double)fp16_to_f32(d_bits);
+            const uint8_t *qs = blk + 2u;
+            const uint8_t *qh = blk + 66u;
+            const uint8_t *signs = blk + 74u;
+            const uint8_t *scales = blk + 106u;
+            const float *xb = x + b * 256u;
+
+            for (size_t ib32 = 0; ib32 < 8u; ++ib32) {
+                uint32_t sc = (uint32_t)((scales[ib32 / 2u] >> (4u * (ib32 % 2u))) & 0x0Fu);
+                double dl = d * (double)(1u + 2u * sc);
+                uint8_t qh_b = qh[ib32];
+                for (size_t l = 0; l < 4u; ++l) {
+                    uint32_t idx1 = (uint32_t)qs[8u * ib32 + 2u * l]
+                                  | (((uint32_t)(qh_b >> (2u * l)) & 1u) << 8);
+                    uint32_t idx2 = (uint32_t)qs[8u * ib32 + 2u * l + 1u]
+                                  | (((uint32_t)(qh_b >> (2u * l + 1u)) & 1u) << 8);
+                    uint32_t g1 = K_IQ3S_GRID[idx1];
+                    uint32_t g2 = K_IQ3S_GRID[idx2];
+                    uint8_t sb = signs[4u * ib32 + l];
+                    const float *x8 = xb + 32u * ib32 + 8u * l;
+                    for (size_t j = 0; j < 4u; ++j) {
+                        double b1 = (double)((g1 >> (8u * j)) & 0xFFu);
+                        double b2 = (double)((g2 >> (8u * j)) & 0xFFu);
+                        double s1 = (sb & (1u << j)) ? -dl : dl;
+                        double s2 = (sb & (1u << (j + 4u))) ? -dl : dl;
+                        acc += (s1 * b1) * (double)x8[j];
+                        acc += (s2 * b2) * (double)x8[j + 4u];
+                    }
+                }
             }
         }
         out[r] = (float)acc;

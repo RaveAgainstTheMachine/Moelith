@@ -375,8 +375,8 @@ fn moelith_info_gguf_audits_supported_and_blocked_types() {
         "expected AUDIT_STATUS=READY, got:\n{stdout_ready}"
     );
 
-    // 2. Unsupported GEMV type (IQ3_S = 21) -> AUDIT_STATUS=BLOCKED, non-zero exit with --strict
-    let blocked_gemv_gguf = dir.join("blocked_iq3s.gguf");
+    // 2. Unsupported GEMV type (TQ1_0 = 34) -> AUDIT_STATUS=BLOCKED, non-zero exit with --strict
+    let blocked_gemv_gguf = dir.join("blocked_tq1_0.gguf");
     write_synthetic_gguf(
         &blocked_gemv_gguf,
         &kvs,
@@ -390,8 +390,8 @@ fn moelith_info_gguf_audits_supported_and_blocked_types() {
             GgufTensorSpec {
                 name: "blk.0.ffn_gate.weight".to_owned(),
                 dims: vec![256, 4],
-                ggml_type: 21,
-                data: zero_tensor_bytes(&[256, 4], 21),
+                ggml_type: 34,
+                data: zero_tensor_bytes(&[256, 4], 34),
             },
         ],
     );
@@ -400,23 +400,23 @@ fn moelith_info_gguf_audits_supported_and_blocked_types() {
     assert!(
         stdout_soft.contains("AUDIT_STATUS=BLOCKED")
             && stdout_soft.contains("BLOCKER_GEMV")
-            && stdout_soft.contains("IQ3_S (21)"),
-        "expected BLOCKER_GEMV for IQ3_S (21), got:\n{stdout_soft}"
+            && stdout_soft.contains("TQ1_0 (34)"),
+        "expected BLOCKER_GEMV for TQ1_0 (34), got:\n{stdout_soft}"
     );
     let (ok_strict, stdout_strict) = run_info_gguf(&blocked_gemv_gguf, true);
-    assert!(!ok_strict, "with --strict, IQ3_S GGUF must fail");
+    assert!(!ok_strict, "with --strict, TQ1_0 GGUF must fail");
     assert!(stdout_strict.contains("AUDIT_STATUS=BLOCKED"));
 
-    // 3. Row-type blocker: token_embd.weight using Q4_0 (2) (GEMV supported, ROW unsupported)
-    let blocked_row_gguf = dir.join("blocked_row_q4_0.gguf");
+    // 3. Row-type blocker: token_embd.weight using TQ1_0 (34) (ROW unsupported)
+    let blocked_row_gguf = dir.join("blocked_row_tq1_0.gguf");
     write_synthetic_gguf(
         &blocked_row_gguf,
         &kvs,
         &[GgufTensorSpec {
             name: "token_embd.weight".to_owned(),
-            dims: vec![32, 4],
-            ggml_type: 2,
-            data: zero_tensor_bytes(&[32, 4], 2),
+            dims: vec![256, 4],
+            ggml_type: 34,
+            data: zero_tensor_bytes(&[256, 4], 34),
         }],
     );
     let (ok_row, stdout_row) = run_info_gguf(&blocked_row_gguf, true);
@@ -427,8 +427,8 @@ fn moelith_info_gguf_audits_supported_and_blocked_types() {
     assert!(
         stdout_row.contains("AUDIT_STATUS=BLOCKED")
             && stdout_row.contains("BLOCKER_ROW")
-            && stdout_row.contains("Q4_0 (2)"),
-        "expected BLOCKER_ROW for Q4_0 (2), got:\n{stdout_row}"
+            && stdout_row.contains("TQ1_0 (34)"),
+        "expected BLOCKER_ROW for TQ1_0 (34), got:\n{stdout_row}"
     );
 }
 

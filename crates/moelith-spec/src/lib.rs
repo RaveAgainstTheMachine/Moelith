@@ -16,7 +16,9 @@ pub use coalesce::{
     TokenExpertAssignment, choose_compute_placement, coalesce_expert_assignments,
     verify_greedy_draft_sequence,
 };
-pub use forward::{BatchForwardOutput, MoeForwardEngine, argmax_token};
+pub use forward::{
+    BatchForwardOutput, MoeForwardEngine, QuantPlacementSummary, QuantTypePlacement, argmax_token,
+};
 pub use grammar::{AllowedTokenSet, TokenConstraint, apply_logit_mask, prune_draft_tokens};
 pub use spec_decode::{
     DraftModel, NgramDraftModel, SpecDecodeConfig, SpecDecodeResult, SpeculativeDecoder,
