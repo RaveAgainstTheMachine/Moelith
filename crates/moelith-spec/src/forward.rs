@@ -6,9 +6,14 @@ use std::path::Path;
 
 use moelith_core::{MemoryTier, MoelithError, Result, SliceKind, TileId};
 use moelith_format::{ManifestSubTensor, MltManifest, read_mlt_probes};
+use moelith_kernels::cuda_dev::{
+    CudaStreamHandle, SUPPORTED_CUDA_DEV_GEMV_TYPES, cuda_argmax_f32_dev, cuda_axpy_f32_dev,
+    cuda_gemv_ggml_dev, cuda_gqa_attention_f32_dev, cuda_head_rms_norm_f32_dev,
+    cuda_rms_norm_f32_dev, cuda_rope_neox_f32_dev, cuda_silu_mul_f32_dev,
+};
 use moelith_kernels::{
     bytes_as_f32_cow, cpu_gqa_attention_f32, cpu_rms_norm_f32, cpu_silu_mul_f32, dequant_ggml_row,
-    gemm_ggml_bytes, gemv_ggml_bytes, softmax_inplace_f32,
+    gemm_ggml_bytes, gemv_ggml_bytes, has_cuda_kernels, softmax_inplace_f32,
 };
 use moelith_kv::LayerKvCache;
 use moelith_router::{
@@ -17,7 +22,9 @@ use moelith_router::{
 };
 use moelith_vtm::{ResidencyState, VirtualTensorPager, VtmConfig, VtmEngine, VtmStats};
 
+use crate::backend::ComputeBackend;
 use crate::coalesce::{ComputePlacement, coalesce_expert_assignments};
+use crate::cuda_exec::CudaForwardState;
 
 /// Output and I/O coalescing telemetry from [`MoeForwardEngine::forward_batch_coalesced`].
 #[derive(Debug, Clone)]
@@ -167,15 +174,28 @@ pub struct MoeForwardEngine {
     rope_table: RopeTable,
     max_seq_len: usize,
     scratch: ScratchBuffers,
+    active_backend: ComputeBackend,
+    cuda_state: Option<CudaForwardState>,
     promote_hot_to_vram: bool,
     probe_bank: Option<ProbeBank>,
     lookahead_stats: LookaheadRecallStats,
 }
 
 impl MoeForwardEngine {
-    /// Opens a `.mlt` model and initializes `VtmEngine`, KV caches, `RoPE` table, and scratch buffers.
+    /// Opens a `.mlt` model using [`ComputeBackend::Auto`] (CUDA when available + VRAM active, else CPU).
     pub fn open(path: impl AsRef<Path>, vtm_cfg: VtmConfig, max_seq_len: usize) -> Result<Self> {
+        Self::open_with_backend(path, vtm_cfg, max_seq_len, ComputeBackend::Auto)
+    }
+
+    /// Opens a `.mlt` model with an explicit [`ComputeBackend`] (`Auto`, `Cpu`, or `Cuda`).
+    pub fn open_with_backend(
+        path: impl AsRef<Path>,
+        vtm_cfg: VtmConfig,
+        max_seq_len: usize,
+        backend: ComputeBackend,
+    ) -> Result<Self> {
         let vtm = VtmEngine::open(path.as_ref(), vtm_cfg)?;
+        let active_backend = backend.resolve(has_cuda_kernels(), vtm.stats().cuda_active)?;
         let probe_bank = match read_mlt_probes(path.as_ref())? {
             Some(blob) => Some(ProbeBank::from_bytes(&blob)?),
             None => None,
@@ -225,6 +245,17 @@ impl MoeForwardEngine {
             manifest.rope_freq_base,
         );
 
+        let cuda_state = if active_backend == ComputeBackend::Cuda {
+            Some(CudaForwardState::new(
+                &manifest,
+                capped_seq,
+                &rope_table.cos,
+                &rope_table.sin,
+            )?)
+        } else {
+            None
+        };
+
         let scratch = ScratchBuffers::new(&manifest);
         let promote_hot_to_vram = vtm.stats().cuda_active;
 
@@ -236,10 +267,16 @@ impl MoeForwardEngine {
             rope_table,
             max_seq_len: capped_seq,
             scratch,
+            active_backend,
+            cuda_state,
             promote_hot_to_vram,
             probe_bank,
             lookahead_stats: LookaheadRecallStats::default(),
         })
+    }
+
+    pub const fn active_backend(&self) -> ComputeBackend {
+        self.active_backend
     }
 
     pub const fn max_seq_len(&self) -> usize {
@@ -263,6 +300,9 @@ impl MoeForwardEngine {
     pub fn truncate_kv(&mut self, new_seq_len: usize) {
         for kv in &mut self.kv_caches {
             kv.truncate(new_seq_len);
+        }
+        if let Some(gpu) = &mut self.cuda_state {
+            gpu.truncate_kv(new_seq_len);
         }
     }
 
@@ -349,11 +389,44 @@ impl MoeForwardEngine {
         for kv in &mut self.kv_caches {
             kv.clear();
         }
+        if let Some(gpu) = &mut self.cuda_state {
+            gpu.reset_kv();
+        }
+    }
+
+    /// Executes one full autoregressive forward pass and returns the greedy argmax token ID.
+    ///
+    /// When [`ComputeBackend::Cuda`] is active, uses `cuda_argmax_f32_dev` on GPU so only 4 bytes
+    /// are copied D2H instead of the entire `[vocab_size]` logit vector.
+    pub fn forward_token_argmax(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        cache_bias_eps: f32,
+    ) -> Result<u32> {
+        if self.active_backend == ComputeBackend::Cuda {
+            return self.forward_token_cuda(token_id, pos, cache_bias_eps, false);
+        }
+        let logits = self.forward_token(token_id, pos, cache_bias_eps)?;
+        Ok(argmax_token(logits).unwrap_or(0))
     }
 
     /// Executes one full autoregressive `MoE` forward pass for `token_id` at sequence `pos`
     /// and returns a slice of `[vocab_size]` output logits.
     pub fn forward_token(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        cache_bias_eps: f32,
+    ) -> Result<&[f32]> {
+        if self.active_backend == ComputeBackend::Cuda {
+            let _ = self.forward_token_cuda(token_id, pos, cache_bias_eps, true)?;
+            return Ok(&self.scratch.logits);
+        }
+        self.forward_token_cpu(token_id, pos, cache_bias_eps)
+    }
+
+    fn forward_token_cpu(
         &mut self,
         token_id: u32,
         pos: usize,
@@ -1141,6 +1214,627 @@ impl MoeForwardEngine {
 
         for (dst, &src) in self.scratch.hidden.iter_mut().zip(&self.scratch.moe_acc) {
             *dst += src;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn forward_token_cuda(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        cache_bias_eps: f32,
+        copy_logits_to_host: bool,
+    ) -> Result<u32> {
+        let vocab = self.manifest.vocab_size as usize;
+        let h = self.manifest.hidden_size as usize;
+        if (token_id as usize) >= vocab {
+            return Err(MoelithError::InvalidArg(format!(
+                "token_id {token_id} out of range for vocab_size {vocab}"
+            )));
+        }
+
+        // 1. Embedding lookup on Tier-1 RAM (1 row = h * 4 B, ~10 KB) + single H2D into d_hidden.
+        let global_tid = TileId::new(TileId::GLOBAL_LAYER, TileId::DENSE_EXPERT, SliceKind::Dense);
+        let emb_spec = self.find_tensor(global_tid, "token_embd.weight")?.clone();
+        {
+            let tile_bytes = self.vtm.load_to_ram(global_tid)?;
+            let slice = sub_slice(tile_bytes, &emb_spec)?;
+            dequant_ggml_row(
+                emb_spec.ggml_type,
+                slice,
+                token_id as usize,
+                h,
+                &mut self.scratch.hidden,
+            )?;
+        }
+        {
+            // Use VtmEngine's single CUDA stream so H2D embedding upload is strictly ordered
+            // before Layer 0 kernels on the same `CUDA_STREAM_NON_BLOCKING` stream.
+            // SAFETY: `self.vtm.cuda_stream()` is a valid live CUDA stream (or null).
+            let stream = unsafe { CudaStreamHandle::from_raw(self.vtm.cuda_stream()) };
+            let gpu = self.cuda_state.as_mut().ok_or_else(|| {
+                MoelithError::Unsupported("CUDA forward state not initialized".into())
+            })?;
+            gpu.d_hidden.copy_from_host(&self.scratch.hidden, stream)?;
+        }
+
+        // 2. Transformer layers (GPU-resident via VramTileLease, seamless Tier-1 CPU fallback).
+        let n_layers = self.manifest.layer_count;
+        for layer_id in 0..n_layers {
+            self.run_layer_cuda(layer_id, pos, cache_bias_eps)?;
+        }
+
+        // 3. Final RMSNorm + LM Head projection on GPU (if global_tid fits in VRAM & quant supported).
+        let out_norm_spec = self.find_tensor(global_tid, "output_norm.weight")?.clone();
+        let lm_head_spec = self
+            .find_tensor(global_tid, "output.weight")
+            .or_else(|_| self.find_tensor(global_tid, "token_embd.weight"))?
+            .clone();
+
+        let gpu_lm_supported = out_norm_spec.ggml_type == 0
+            && SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&lm_head_spec.ggml_type);
+
+        if gpu_lm_supported && let Ok(Some(lease)) = self.vtm.lease_vram_tile(global_tid) {
+            let gpu = self
+                .cuda_state
+                .as_mut()
+                .ok_or_else(|| MoelithError::Unsupported("CUDA state missing".into()))?;
+            // SAFETY: `lease.stream()` is a valid live CUDA stream owned by VtmEngine.
+            let stream = unsafe { CudaStreamHandle::from_raw(lease.stream()) };
+            let norm_ptr = lease
+                .sub_device_ptr(
+                    out_norm_spec.offset_in_tile as usize,
+                    out_norm_spec.byte_len as usize,
+                )?
+                .cast::<f32>();
+            let lm_ptr = lease.sub_device_ptr(
+                lm_head_spec.offset_in_tile as usize,
+                lm_head_spec.byte_len as usize,
+            )?;
+            // SAFETY: Device pointers are bounds-checked sub-slices of pinned `lease`.
+            unsafe {
+                cuda_rms_norm_f32_dev(
+                    &gpu.d_hidden,
+                    norm_ptr,
+                    self.manifest.rms_norm_eps,
+                    &mut gpu.d_normed,
+                    h,
+                    stream,
+                )?;
+                cuda_gemv_ggml_dev(
+                    lm_head_spec.ggml_type,
+                    lm_ptr,
+                    &gpu.d_normed,
+                    &mut gpu.d_logits,
+                    vocab,
+                    h,
+                    stream,
+                )?;
+            }
+            if copy_logits_to_host {
+                gpu.d_logits
+                    .copy_to_host(&mut self.scratch.logits, stream)?;
+                return Ok(argmax_token(&self.scratch.logits).unwrap_or(0));
+            }
+            return cuda_argmax_f32_dev(&gpu.d_logits, &mut gpu.d_argmax_idx, vocab, stream);
+        }
+
+        // Hybrid fallback: global_tid didn't fit in VRAM or uses non-CUDA-dev quant -> CPU LM head.
+        {
+            // SAFETY: `self.vtm.cuda_stream()` is a valid live CUDA stream (or null).
+            let stream = unsafe { CudaStreamHandle::from_raw(self.vtm.cuda_stream()) };
+            let gpu = self
+                .cuda_state
+                .as_ref()
+                .ok_or_else(|| MoelithError::Unsupported("CUDA state missing".into()))?;
+            gpu.d_hidden
+                .copy_to_host(&mut self.scratch.hidden, stream)?;
+        }
+        let tile_bytes = self.vtm.load_to_ram(global_tid)?;
+        let norm_w = bytes_to_f32_vec(sub_slice(tile_bytes, &out_norm_spec)?)?;
+        cpu_rms_norm_f32(
+            &self.scratch.hidden,
+            &norm_w,
+            self.manifest.rms_norm_eps,
+            &mut self.scratch.normed,
+        )?;
+        let lm_w = sub_slice(tile_bytes, &lm_head_spec)?;
+        gemv_ggml_bytes(
+            lm_head_spec.ggml_type,
+            lm_w,
+            &self.scratch.normed,
+            &mut self.scratch.logits,
+            vocab,
+            h,
+        )?;
+        Ok(argmax_token(&self.scratch.logits).unwrap_or(0))
+    }
+
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn run_layer_cuda(&mut self, layer_id: u16, pos: usize, cache_bias_eps: f32) -> Result<()> {
+        let h = self.manifest.hidden_size as usize;
+        let q_heads = self.manifest.head_count as usize;
+        let kv_heads = self.manifest.head_count_kv as usize;
+        let head_dim = self.manifest.head_dim as usize;
+        let q_dim = q_heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let eps = self.manifest.rms_norm_eps;
+
+        let dense_tid = TileId::new(layer_id, TileId::DENSE_EXPERT, SliceKind::Dense);
+        let attn_norm_spec = self
+            .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_norm.weight"))?
+            .clone();
+        let wq_spec = self
+            .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_q.weight"))?
+            .clone();
+        let wk_spec = self
+            .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_k.weight"))?
+            .clone();
+        let wv_spec = self
+            .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_v.weight"))?
+            .clone();
+        let wo_spec = self
+            .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_output.weight"))?
+            .clone();
+        let ffn_norm_spec = self
+            .find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_norm.weight"))?
+            .clone();
+        let q_norm_spec = self
+            .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_q_norm.weight"))
+            .ok()
+            .cloned();
+        let k_norm_spec = self
+            .find_tensor(dense_tid, &format!("blk.{layer_id}.attn_k_norm.weight"))
+            .ok()
+            .cloned();
+
+        let dense_ffn_specs = if self.manifest.expert_count == 0 {
+            Some((
+                self.find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_gate.weight"))?
+                    .clone(),
+                self.find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_up.weight"))?
+                    .clone(),
+                self.find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_down.weight"))?
+                    .clone(),
+            ))
+        } else {
+            None
+        };
+        let router_spec = if self.manifest.expert_count > 0 {
+            Some(
+                self.find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_gate_inp.weight"))?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+
+        let all_gpu_supported = attn_norm_spec.ggml_type == 0
+            && ffn_norm_spec.ggml_type == 0
+            && q_norm_spec.as_ref().is_none_or(|s| s.ggml_type == 0)
+            && k_norm_spec.as_ref().is_none_or(|s| s.ggml_type == 0)
+            && SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&wq_spec.ggml_type)
+            && SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&wk_spec.ggml_type)
+            && SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&wv_spec.ggml_type)
+            && SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&wo_spec.ggml_type)
+            && dense_ffn_specs.as_ref().is_none_or(|(g, u, d)| {
+                SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&g.ggml_type)
+                    && SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&u.ggml_type)
+                    && SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&d.ggml_type)
+            })
+            && router_spec
+                .as_ref()
+                .is_none_or(|r| SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&r.ggml_type));
+
+        if !all_gpu_supported {
+            // Hybrid fallback for unsupported quant types: sync hidden to host, run CPU layer, sync back.
+            // SAFETY: `self.vtm.cuda_stream()` is a valid live CUDA stream (or null).
+            let st = unsafe { CudaStreamHandle::from_raw(self.vtm.cuda_stream()) };
+            {
+                let gpu = self
+                    .cuda_state
+                    .as_ref()
+                    .ok_or_else(|| MoelithError::Unsupported("CUDA state missing".into()))?;
+                gpu.d_hidden.copy_to_host(&mut self.scratch.hidden, st)?;
+            }
+            self.run_layer(layer_id, pos, cache_bias_eps)?;
+            {
+                let gpu = self
+                    .cuda_state
+                    .as_mut()
+                    .ok_or_else(|| MoelithError::Unsupported("CUDA state missing".into()))?;
+                gpu.d_hidden.copy_from_host(&self.scratch.hidden, st)?;
+            }
+            return Ok(());
+        }
+
+        let chosen: Vec<RoutedExpert> = {
+            let Some(lease) = self.vtm.lease_vram_tile(dense_tid)? else {
+                return Err(MoelithError::Unsupported("VRAM pool unavailable".into()));
+            };
+            let gpu = self
+                .cuda_state
+                .as_mut()
+                .ok_or_else(|| MoelithError::Unsupported("CUDA state missing".into()))?;
+            // SAFETY: `lease.stream()` is a valid live CUDA stream owned by VtmEngine.
+            let stream = unsafe { CudaStreamHandle::from_raw(lease.stream()) };
+
+            let attn_norm_ptr = lease
+                .sub_device_ptr(
+                    attn_norm_spec.offset_in_tile as usize,
+                    attn_norm_spec.byte_len as usize,
+                )?
+                .cast::<f32>();
+            let wq_ptr =
+                lease.sub_device_ptr(wq_spec.offset_in_tile as usize, wq_spec.byte_len as usize)?;
+            let wk_ptr =
+                lease.sub_device_ptr(wk_spec.offset_in_tile as usize, wk_spec.byte_len as usize)?;
+            let wv_ptr =
+                lease.sub_device_ptr(wv_spec.offset_in_tile as usize, wv_spec.byte_len as usize)?;
+            let wo_ptr =
+                lease.sub_device_ptr(wo_spec.offset_in_tile as usize, wo_spec.byte_len as usize)?;
+            let ffn_norm_ptr = lease
+                .sub_device_ptr(
+                    ffn_norm_spec.offset_in_tile as usize,
+                    ffn_norm_spec.byte_len as usize,
+                )?
+                .cast::<f32>();
+
+            // SAFETY: All sub-device pointers are bounds-checked within pinned `lease`.
+            unsafe {
+                cuda_rms_norm_f32_dev(
+                    &gpu.d_hidden,
+                    attn_norm_ptr,
+                    eps,
+                    &mut gpu.d_normed,
+                    h,
+                    stream,
+                )?;
+                cuda_gemv_ggml_dev(
+                    wq_spec.ggml_type,
+                    wq_ptr,
+                    &gpu.d_normed,
+                    &mut gpu.d_q,
+                    q_dim,
+                    h,
+                    stream,
+                )?;
+                cuda_gemv_ggml_dev(
+                    wk_spec.ggml_type,
+                    wk_ptr,
+                    &gpu.d_normed,
+                    &mut gpu.d_k,
+                    kv_dim,
+                    h,
+                    stream,
+                )?;
+                cuda_gemv_ggml_dev(
+                    wv_spec.ggml_type,
+                    wv_ptr,
+                    &gpu.d_normed,
+                    &mut gpu.d_v,
+                    kv_dim,
+                    h,
+                    stream,
+                )?;
+                if let Some(qn) = &q_norm_spec {
+                    let qn_ptr = lease
+                        .sub_device_ptr(qn.offset_in_tile as usize, qn.byte_len as usize)?
+                        .cast::<f32>();
+                    cuda_head_rms_norm_f32_dev(
+                        &mut gpu.d_q,
+                        qn_ptr,
+                        eps,
+                        q_heads,
+                        head_dim,
+                        stream,
+                    )?;
+                }
+                if let Some(kn) = &k_norm_spec {
+                    let kn_ptr = lease
+                        .sub_device_ptr(kn.offset_in_tile as usize, kn.byte_len as usize)?
+                        .cast::<f32>();
+                    cuda_head_rms_norm_f32_dev(
+                        &mut gpu.d_k,
+                        kn_ptr,
+                        eps,
+                        kv_heads,
+                        head_dim,
+                        stream,
+                    )?;
+                }
+            }
+
+            cuda_rope_neox_f32_dev(
+                &mut gpu.d_q,
+                &gpu.d_rope_cos,
+                &gpu.d_rope_sin,
+                pos,
+                q_heads,
+                head_dim,
+                stream,
+            )?;
+            cuda_rope_neox_f32_dev(
+                &mut gpu.d_k,
+                &gpu.d_rope_cos,
+                &gpu.d_rope_sin,
+                pos,
+                kv_heads,
+                head_dim,
+                stream,
+            )?;
+
+            let seq_len = gpu.write_kv_from_scratch(layer_id as usize, pos, stream)?;
+            cuda_gqa_attention_f32_dev(
+                &gpu.d_q,
+                &gpu.d_k_caches[layer_id as usize],
+                &gpu.d_v_caches[layer_id as usize],
+                &mut gpu.d_attn_out,
+                q_heads,
+                kv_heads,
+                seq_len,
+                head_dim,
+                stream,
+            )?;
+
+            // SAFETY: `wo_ptr` and `ffn_norm_ptr` are bounds-checked within pinned `lease`.
+            unsafe {
+                cuda_gemv_ggml_dev(
+                    wo_spec.ggml_type,
+                    wo_ptr,
+                    &gpu.d_attn_out,
+                    &mut gpu.d_proj_out,
+                    h,
+                    q_dim,
+                    stream,
+                )?;
+            }
+            cuda_axpy_f32_dev(&mut gpu.d_hidden, &gpu.d_proj_out, 1.0, h, stream)?;
+
+            // SAFETY: `ffn_norm_ptr` is bounds-checked within pinned `lease`.
+            unsafe {
+                cuda_rms_norm_f32_dev(
+                    &gpu.d_hidden,
+                    ffn_norm_ptr,
+                    eps,
+                    &mut gpu.d_normed,
+                    h,
+                    stream,
+                )?;
+            }
+
+            if let Some((gate_spec, up_spec, down_spec)) = &dense_ffn_specs {
+                let effn = self.manifest.expert_ffn_dim as usize;
+                let g_ptr = lease.sub_device_ptr(
+                    gate_spec.offset_in_tile as usize,
+                    gate_spec.byte_len as usize,
+                )?;
+                let u_ptr = lease
+                    .sub_device_ptr(up_spec.offset_in_tile as usize, up_spec.byte_len as usize)?;
+                let d_ptr = lease.sub_device_ptr(
+                    down_spec.offset_in_tile as usize,
+                    down_spec.byte_len as usize,
+                )?;
+                // SAFETY: Bounds-checked within pinned `lease`.
+                unsafe {
+                    cuda_gemv_ggml_dev(
+                        gate_spec.ggml_type,
+                        g_ptr,
+                        &gpu.d_normed,
+                        &mut gpu.d_gate,
+                        effn,
+                        h,
+                        stream,
+                    )?;
+                    cuda_gemv_ggml_dev(
+                        up_spec.ggml_type,
+                        u_ptr,
+                        &gpu.d_normed,
+                        &mut gpu.d_up,
+                        effn,
+                        h,
+                        stream,
+                    )?;
+                }
+                cuda_silu_mul_f32_dev(&gpu.d_gate, &gpu.d_up, &mut gpu.d_swiglu, effn, stream)?;
+                // SAFETY: Bounds-checked within pinned `lease`.
+                unsafe {
+                    cuda_gemv_ggml_dev(
+                        down_spec.ggml_type,
+                        d_ptr,
+                        &gpu.d_swiglu,
+                        &mut gpu.d_down,
+                        h,
+                        effn,
+                        stream,
+                    )?;
+                }
+                cuda_axpy_f32_dev(&mut gpu.d_hidden, &gpu.d_down, 1.0, h, stream)?;
+                Vec::new()
+            } else {
+                let router_spec = router_spec
+                    .as_ref()
+                    .ok_or_else(|| MoelithError::InvalidFormat("missing router gate".into()))?;
+                let n_exp = self.manifest.expert_count as usize;
+                let r_ptr = lease.sub_device_ptr(
+                    router_spec.offset_in_tile as usize,
+                    router_spec.byte_len as usize,
+                )?;
+                // SAFETY: Bounds-checked within pinned `lease`.
+                unsafe {
+                    cuda_gemv_ggml_dev(
+                        router_spec.ggml_type,
+                        r_ptr,
+                        &gpu.d_normed,
+                        &mut gpu.d_router_logits,
+                        n_exp,
+                        h,
+                        stream,
+                    )?;
+                }
+                gpu.d_router_logits
+                    .copy_to_host(&mut self.scratch.router_logits[..n_exp], stream)?;
+                softmax_inplace_f32(&mut self.scratch.router_logits[..n_exp]);
+                // Drop `lease` before querying `self.vtm.residency` for experts.
+                drop(lease);
+
+                let candidates: Vec<RoutedExpert> = (0..n_exp)
+                    .map(|e| {
+                        let etid = TileId::new(layer_id, e as u16, SliceKind::Base);
+                        let tier = match self.vtm.residency(etid) {
+                            ResidencyState::ResidentVram | ResidencyState::LoadingToVram => {
+                                MemoryTier::Vram
+                            }
+                            ResidencyState::ResidentRam | ResidencyState::LoadingToRam => {
+                                MemoryTier::Ram
+                            }
+                            ResidencyState::ColdOnDisk => MemoryTier::Nvme,
+                        };
+                        RoutedExpert {
+                            expert_id: e as u16,
+                            prob: self.scratch.router_logits[e],
+                            tier,
+                        }
+                    })
+                    .collect();
+
+                let top_k = (self.manifest.expert_used_count as usize).clamp(1, n_exp);
+                select_experts_with_cache_bias(&candidates, top_k, cache_bias_eps)
+            }
+        };
+
+        if chosen.is_empty() {
+            return Ok(());
+        }
+        self.run_routed_experts_cuda(layer_id, &chosen)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_routed_experts_cuda(&mut self, layer_id: u16, chosen: &[RoutedExpert]) -> Result<()> {
+        let h = self.manifest.hidden_size as usize;
+        let effn = self.manifest.expert_ffn_dim as usize;
+        let weight_sum: f32 = chosen.iter().map(|c| c.prob).sum::<f32>().max(1e-9);
+
+        let expert_tids: Vec<TileId> = chosen
+            .iter()
+            .map(|c| TileId::new(layer_id, c.expert_id, SliceKind::Base))
+            .collect();
+        let _ = self.vtm.prefetch_batch_to_ram(&expert_tids)?;
+
+        let mut synced_normed_to_host = false;
+        for (&expert, &etid) in chosen.iter().zip(&expert_tids) {
+            let gate_spec = self.find_expert_tensor(etid, "ffn_gate")?.clone();
+            let up_spec = self.find_expert_tensor(etid, "ffn_up")?.clone();
+            let down_spec = self.find_expert_tensor(etid, "ffn_down")?.clone();
+            let w = expert.prob / weight_sum;
+
+            let exp_gpu_supported = SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&gate_spec.ggml_type)
+                && SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&up_spec.ggml_type)
+                && SUPPORTED_CUDA_DEV_GEMV_TYPES.contains(&down_spec.ggml_type);
+
+            if exp_gpu_supported && let Ok(Some(lease)) = self.vtm.lease_vram_tile(etid) {
+                let gpu = self
+                    .cuda_state
+                    .as_mut()
+                    .ok_or_else(|| MoelithError::Unsupported("CUDA state missing".into()))?;
+                // SAFETY: `lease.stream()` is a valid live CUDA stream owned by VtmEngine.
+                let stream = unsafe { CudaStreamHandle::from_raw(lease.stream()) };
+                let g_ptr = lease.sub_device_ptr(
+                    gate_spec.offset_in_tile as usize,
+                    gate_spec.byte_len as usize,
+                )?;
+                let u_ptr = lease
+                    .sub_device_ptr(up_spec.offset_in_tile as usize, up_spec.byte_len as usize)?;
+                let d_ptr = lease.sub_device_ptr(
+                    down_spec.offset_in_tile as usize,
+                    down_spec.byte_len as usize,
+                )?;
+                // SAFETY: Sub-device pointers are bounds-checked within pinned `lease`.
+                unsafe {
+                    cuda_gemv_ggml_dev(
+                        gate_spec.ggml_type,
+                        g_ptr,
+                        &gpu.d_normed,
+                        &mut gpu.d_gate,
+                        effn,
+                        h,
+                        stream,
+                    )?;
+                    cuda_gemv_ggml_dev(
+                        up_spec.ggml_type,
+                        u_ptr,
+                        &gpu.d_normed,
+                        &mut gpu.d_up,
+                        effn,
+                        h,
+                        stream,
+                    )?;
+                }
+                cuda_silu_mul_f32_dev(&gpu.d_gate, &gpu.d_up, &mut gpu.d_swiglu, effn, stream)?;
+                // SAFETY: Sub-device pointers are bounds-checked within pinned `lease`.
+                unsafe {
+                    cuda_gemv_ggml_dev(
+                        down_spec.ggml_type,
+                        d_ptr,
+                        &gpu.d_swiglu,
+                        &mut gpu.d_down,
+                        h,
+                        effn,
+                        stream,
+                    )?;
+                }
+                cuda_axpy_f32_dev(&mut gpu.d_hidden, &gpu.d_down, w, h, stream)?;
+                continue;
+            }
+
+            // Hybrid Tier-1 CPU fallback when VRAM is full/pinned or quant unsupported on GPU.
+            // SAFETY: `self.vtm.cuda_stream()` is a valid live CUDA stream (or null).
+            let st = unsafe { CudaStreamHandle::from_raw(self.vtm.cuda_stream()) };
+            if !synced_normed_to_host {
+                let gpu = self
+                    .cuda_state
+                    .as_ref()
+                    .ok_or_else(|| MoelithError::Unsupported("CUDA state missing".into()))?;
+                gpu.d_normed.copy_to_host(&mut self.scratch.normed, st)?;
+                synced_normed_to_host = true;
+            }
+            let tile_bytes = self.vtm.load_to_ram(etid)?;
+            gemv_ggml_bytes(
+                gate_spec.ggml_type,
+                sub_slice(tile_bytes, &gate_spec)?,
+                &self.scratch.normed,
+                &mut self.scratch.gate_buf,
+                effn,
+                h,
+            )?;
+            gemv_ggml_bytes(
+                up_spec.ggml_type,
+                sub_slice(tile_bytes, &up_spec)?,
+                &self.scratch.normed,
+                &mut self.scratch.up_buf,
+                effn,
+                h,
+            )?;
+            cpu_silu_mul_f32(
+                &self.scratch.gate_buf,
+                &self.scratch.up_buf,
+                &mut self.scratch.swiglu_buf,
+            )?;
+            gemv_ggml_bytes(
+                down_spec.ggml_type,
+                sub_slice(tile_bytes, &down_spec)?,
+                &self.scratch.swiglu_buf,
+                &mut self.scratch.down_buf,
+                h,
+                effn,
+            )?;
+            let gpu = self
+                .cuda_state
+                .as_mut()
+                .ok_or_else(|| MoelithError::Unsupported("CUDA state missing".into()))?;
+            gpu.d_down.copy_from_host(&self.scratch.down_buf, st)?;
+            cuda_axpy_f32_dev(&mut gpu.d_hidden, &gpu.d_down, w, h, st)?;
         }
         Ok(())
     }

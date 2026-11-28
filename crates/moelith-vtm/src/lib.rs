@@ -11,7 +11,7 @@ use std::collections::HashMap;
 pub use aligned::AlignedBuffer;
 pub use cache::WTinyLfuSketch;
 pub use cuda::{CudaRuntime, VramSlabPool};
-pub use engine::{VtmConfig, VtmEngine, VtmStats};
+pub use engine::{VramTileLease, VtmConfig, VtmEngine, VtmStats};
 use moelith_core::{MemoryTier, MoelithError, Result, TileId};
 pub use storage::{DirectTileReader, IoBackendKind, TileReadRequest};
 

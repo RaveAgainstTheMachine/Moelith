@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use moelith_core::{MoelithError, Result, VERSION};
 use moelith_format::{BpeTokenizer, ChatMessageInput, MltManifest, read_mlt_tokenizer};
-use moelith_spec::{MoeForwardEngine, argmax_token};
+use moelith_spec::{ComputeBackend, MoeForwardEngine};
 use moelith_vtm::{TierBudgets, VtmConfig, VtmEngine, VtmStats};
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +61,7 @@ struct AtomicMetrics {
     ram_evictions: AtomicU64,
     vram_evictions: AtomicU64,
     cuda_active: AtomicBool,
+    compute_backend_cuda: AtomicBool,
     tokens_generated: AtomicU64,
     prefill_tokens_total: AtomicU64,
 }
@@ -89,6 +90,7 @@ struct ModelInfoSnapshot {
     arch: String,
     max_context: usize,
     has_tokenizer: bool,
+    compute_backend: String,
 }
 
 /// Shared runtime state owned by [`MoelithServer`].
@@ -198,11 +200,12 @@ impl DaemonState {
             requested_ctx
         };
 
-        let (runtime, arch, tiles, has_tokenizer) =
+        let (runtime, arch, tiles, has_tokenizer, compute_backend) =
             match MoeForwardEngine::open(path.as_ref(), cfg, effective_ctx) {
                 Ok(moe) => {
                     let arch = moe.manifest().arch.clone();
                     let tiles = moe.manifest().tiles.len();
+                    let backend_str = moe.active_backend().as_str().to_owned();
                     let tokenizer = read_mlt_tokenizer(path.as_ref())?.map(Box::new);
                     let has_tok = tokenizer.is_some();
                     (
@@ -213,6 +216,7 @@ impl DaemonState {
                         arch,
                         tiles,
                         has_tok,
+                        backend_str,
                     )
                 }
                 Err(err) if opts.allow_tile_only => {
@@ -227,12 +231,14 @@ impl DaemonState {
                         arch,
                         tiles,
                         false,
+                        ComputeBackend::Cpu.as_str().to_owned(),
                     )
                 }
                 Err(err) => return Err(err),
             };
 
         let stats = runtime.vtm_stats();
+        let is_cuda_backend = compute_backend == "cuda";
         let resp = LoadResponse {
             loaded: true,
             model_id: id.clone(),
@@ -242,6 +248,7 @@ impl DaemonState {
             io_backend: format!("{:?}", stats.io_backend),
             max_context: effective_ctx,
             has_tokenizer,
+            compute_backend: compute_backend.clone(),
         };
 
         let mut guard = self
@@ -260,8 +267,12 @@ impl DaemonState {
                 arch,
                 max_context: effective_ctx,
                 has_tokenizer,
+                compute_backend,
             });
         }
+        self.metrics
+            .compute_backend_cuda
+            .store(is_cuda_backend, Ordering::Relaxed);
         self.metrics.sync_from_stats(stats);
         Ok(resp)
     }
@@ -470,6 +481,7 @@ pub struct LoadResponse {
     pub io_backend: String,
     pub max_context: usize,
     pub has_tokenizer: bool,
+    pub compute_backend: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -654,6 +666,7 @@ fn handle_models(stream: &mut TcpStream, state: &DaemonState) -> Result<()> {
             "arch": m.arch,
             "max_context": m.max_context,
             "has_tokenizer": m.has_tokenizer,
+            "compute_backend": m.compute_backend,
         })]
     } else {
         Vec::new()
@@ -715,6 +728,11 @@ fn handle_metrics(stream: &mut TcpStream, state: &DaemonState) -> Result<()> {
             out,
             "moelith_vtm_cuda_active {}",
             u8::from(state.metrics.cuda_active.load(Ordering::Relaxed))
+        );
+        let _ = writeln!(
+            out,
+            "moelith_compute_backend_cuda {}",
+            u8::from(state.metrics.compute_backend_cuda.load(Ordering::Relaxed))
         );
     } else {
         let _ = writeln!(out, "moelith_model_loaded 0");
@@ -955,8 +973,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &DaemonState, body: &[
             if pos > 0 && pos % 4 == 0 && is_peer_disconnected(stream) {
                 return Ok(());
             }
-            let logits = moe.forward_token(tok, pos, 0.0)?;
-            next_tok = argmax_token(logits).unwrap_or(0);
+            next_tok = moe.forward_token_argmax(tok, pos, 0.0)?;
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         state
@@ -1046,8 +1063,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &DaemonState, body: &[
 
             if step + 1 < req.max_tokens {
                 let pos = prompt_tokens.len() + step;
-                let logits = moe.forward_token(next_tok, pos, 0.0)?;
-                next_tok = argmax_token(logits).unwrap_or(0);
+                next_tok = moe.forward_token_argmax(next_tok, pos, 0.0)?;
             }
         }
 

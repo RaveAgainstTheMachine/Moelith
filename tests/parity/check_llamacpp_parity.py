@@ -174,6 +174,8 @@ def main() -> int:
     ap.add_argument("--mlt", type=Path, default=None, help="Pre-packed .mlt (packs to /tmp if omitted)")
     ap.add_argument("--prompt", type=str, default=DEFAULT_PROMPT)
     ap.add_argument("--tokens", type=str, default=None, help="Explicit comma-separated token IDs")
+    ap.add_argument("--backend", type=str, default="auto", choices=["auto", "cpu", "cuda"], help="Moelith compute backend")
+    ap.add_argument("--vram-mb", type=int, default=None, help="Optional VRAM budget in MiB for Moelith")
     ap.add_argument("--report", type=Path, default=None, help="Optional Markdown report output path")
     args = ap.parse_args()
 
@@ -227,14 +229,24 @@ def main() -> int:
         noise_floor = float(floor_stats["mean_kl"])
         gate_kl = max(1e-3, 2.0 * noise_floor)
 
+        moelith_base_cmd = [
+            str(moelith_bin),
+            "eval-tokens",
+            str(mlt_path),
+            "--backend",
+            args.backend,
+        ]
+        if args.vram_mb is not None:
+            moelith_base_cmd.extend(["--vram-mb", str(args.vram_mb)])
+
         res_gpu = subprocess.run(
-            [str(moelith_bin), "eval-tokens", str(mlt_path), "--compare-logits", str(llama_gpu_bin)],
+            [*moelith_base_cmd, "--compare-logits", str(llama_gpu_bin)],
             capture_output=True,
             text=True,
             check=True,
         )
         res_cpu = subprocess.run(
-            [str(moelith_bin), "eval-tokens", str(mlt_path), "--compare-logits", str(llama_cpu_bin)],
+            [*moelith_base_cmd, "--compare-logits", str(llama_cpu_bin)],
             capture_output=True,
             text=True,
             check=True,
@@ -246,10 +258,14 @@ def main() -> int:
         moelith_vs_cpu_kl = float(m_cpu["MEAN_KL"])
         passed = moelith_vs_gpu_kl <= gate_kl and moelith_vs_cpu_kl <= gate_kl
 
-        summary = f"""# Tier-1 Teacher-Forced Logit Parity Report (Milestone 5A)
+        backend_line = f"- **Moelith Backend:** `{args.backend}`" + (
+            f" (`vram_mb={args.vram_mb}`)" if args.vram_mb is not None else ""
+        )
+        summary = f"""# Tier-1 Teacher-Forced Logit Parity Report
 
 - **Model:** `<MODEL_DIR>/{args.gguf.name}`
 - **GGUF SHA-256:** `{gguf_sha}`
+{backend_line}
 - **Pinned `llama.cpp`:** `{llama_ver}` (both `llama-tokenize` and `libllama.so`)
 - **Positions Evaluated:** `{len(tokens)}` (`{tok_csv}`)
 - **Noise Floor Reference:** {floor_label}

@@ -212,6 +212,20 @@ impl VramSlabPool {
         }
     }
 
+    /// Returns a read-only device pointer for `slot` if `slot < total_slots`.
+    pub fn slot_device_ptr_checked(&self, slot: usize) -> Option<*const c_void> {
+        if slot < self.total_slots {
+            Some(self.slot_device_ptr(slot).cast_const())
+        } else {
+            None
+        }
+    }
+
+    /// Returns the non-blocking CUDA stream associated with this VRAM arena.
+    pub const fn stream(&self) -> *mut c_void {
+        self.stream
+    }
+
     /// Copies `src` from host RAM to VRAM `slot` via `cudaMemcpyAsync` and synchronizes stream.
     pub fn upload_sync(&self, slot: usize, src: &[u8]) -> Result<()> {
         if slot >= self.total_slots || src.len() > self.slot_bytes {
@@ -283,6 +297,168 @@ impl Drop for VramSlabPool {
         unsafe {
             let _ = (self.rt.cuda_stream_destroy)(self.stream);
             let _ = (self.rt.cuda_free)(self.arena_ptr);
+        }
+    }
+}
+
+/// Byte-budgeted CUDA VRAM tile pool supporting heterogeneous tile sizes (e.g. 650 MB global
+/// embeddings alongside 53 MB layer tiles) without `max_padded` slab waste.
+pub struct VramBytePool {
+    rt: CudaRuntime,
+    stream: *mut c_void,
+    budget_bytes: usize,
+    used_bytes: usize,
+}
+
+// SAFETY: `VramBytePool` exclusively owns its CUDA runtime and stream.
+unsafe impl Send for VramBytePool {}
+
+impl fmt::Debug for VramBytePool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VramBytePool")
+            .field("budget_bytes", &self.budget_bytes)
+            .field("used_bytes", &self.used_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VramBytePool {
+    pub fn new(rt: CudaRuntime, budget_bytes: usize) -> Result<Self> {
+        if budget_bytes == 0 {
+            return Err(MoelithError::OutOfMemory {
+                tier: MemoryTier::Vram,
+                requested: 1,
+            });
+        }
+        let mut stream: *mut c_void = ptr::null_mut();
+        // SAFETY: `stream` is a valid out-pointer.
+        let s_rc = unsafe { (rt.cuda_stream_create)(&raw mut stream, CUDA_STREAM_NON_BLOCKING) };
+        if s_rc != CUDA_SUCCESS {
+            return Err(MoelithError::Io(std::io::Error::other(format!(
+                "cudaStreamCreateWithFlags failed: error {s_rc}"
+            ))));
+        }
+        Ok(Self {
+            rt,
+            stream,
+            budget_bytes,
+            used_bytes: 0,
+        })
+    }
+
+    pub const fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    pub const fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    pub const fn stream(&self) -> *mut c_void {
+        self.stream
+    }
+
+    pub fn alloc_and_upload_sync(
+        &mut self,
+        padded_bytes: usize,
+        src: &[u8],
+    ) -> Result<*mut c_void> {
+        if src.len() > padded_bytes
+            || self.used_bytes.saturating_add(padded_bytes) > self.budget_bytes
+        {
+            return Err(MoelithError::OutOfMemory {
+                tier: MemoryTier::Vram,
+                requested: padded_bytes,
+            });
+        }
+        let mut ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: `ptr` is a valid out-pointer; `padded_bytes > 0`.
+        let rc = unsafe { (self.rt.cuda_malloc)(&raw mut ptr, padded_bytes.max(1)) };
+        if rc != CUDA_SUCCESS || ptr.is_null() {
+            return Err(MoelithError::OutOfMemory {
+                tier: MemoryTier::Vram,
+                requested: padded_bytes,
+            });
+        }
+        if !src.is_empty() {
+            // SAFETY: `ptr` has capacity >= `src.len()`; `src` is valid host memory.
+            let c_rc = unsafe {
+                (self.rt.cuda_memcpy_async)(
+                    ptr,
+                    src.as_ptr().cast::<c_void>(),
+                    src.len(),
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                    self.stream,
+                )
+            };
+            if c_rc != CUDA_SUCCESS {
+                unsafe {
+                    let _ = (self.rt.cuda_free)(ptr);
+                }
+                return Err(MoelithError::Io(std::io::Error::other(format!(
+                    "cudaMemcpyAsync H2D failed: error {c_rc}"
+                ))));
+            }
+            let sync_rc = unsafe { (self.rt.cuda_stream_sync)(self.stream) };
+            if sync_rc != CUDA_SUCCESS {
+                unsafe {
+                    let _ = (self.rt.cuda_free)(ptr);
+                }
+                return Err(MoelithError::Io(std::io::Error::other(format!(
+                    "cudaStreamSynchronize failed: error {sync_rc}"
+                ))));
+            }
+        }
+        self.used_bytes += padded_bytes;
+        Ok(ptr)
+    }
+
+    /// # Safety
+    /// `ptr` must have been returned by [`Self::alloc_and_upload_sync`] with `padded_bytes`.
+    pub unsafe fn free_tile(&mut self, ptr: *mut c_void, padded_bytes: usize) {
+        if !ptr.is_null() {
+            unsafe {
+                let _ = (self.rt.cuda_free)(ptr);
+            }
+        }
+        self.used_bytes = self.used_bytes.saturating_sub(padded_bytes);
+    }
+
+    /// # Safety
+    /// `src` must point to at least `dst.len()` valid device bytes allocated by this pool.
+    pub unsafe fn download_ptr_sync(&self, src: *const c_void, dst: &mut [u8]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let rc = unsafe {
+            (self.rt.cuda_memcpy_async)(
+                dst.as_mut_ptr().cast::<c_void>(),
+                src,
+                dst.len(),
+                CUDA_MEMCPY_DEVICE_TO_HOST,
+                self.stream,
+            )
+        };
+        if rc != CUDA_SUCCESS {
+            return Err(MoelithError::Io(std::io::Error::other(format!(
+                "cudaMemcpyAsync D2H failed: error {rc}"
+            ))));
+        }
+        let sync_rc = unsafe { (self.rt.cuda_stream_sync)(self.stream) };
+        if sync_rc != CUDA_SUCCESS {
+            return Err(MoelithError::Io(std::io::Error::other(format!(
+                "cudaStreamSynchronize failed: error {sync_rc}"
+            ))));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VramBytePool {
+    fn drop(&mut self) {
+        // SAFETY: `self.stream` was created by `self.rt`.
+        unsafe {
+            let _ = (self.rt.cuda_stream_destroy)(self.stream);
         }
     }
 }

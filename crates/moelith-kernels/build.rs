@@ -2,10 +2,18 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
+fn cuda_fail(require_cuda: bool, msg: &str) {
+    println!("cargo:warning=moelith-kernels CUDA build skipped: {msg}");
+    assert!(!require_cuda, "MOELITH_REQUIRE_CUDA=1: {msg}");
+}
+
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(moelith_has_cuda)");
     println!("cargo:rerun-if-changed=kernels/cpu/moelith_cpu_kernels.c");
     println!("cargo:rerun-if-changed=kernels/cuda/moelith_cuda_kernels.cu");
+    println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-env-changed=MOELITH_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=MOELITH_REQUIRE_CUDA");
 
     // 1. Always compile portable C11 CPU micro-kernels.
     let mut c_build = cc::Build::new();
@@ -19,9 +27,22 @@ fn main() {
     }
     c_build.compile("moelith_cpu_kernels");
 
+    let require_cuda =
+        env::var("MOELITH_REQUIRE_CUDA").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
     // 2. Optionally compile native CUDA C++ kernels if `nvcc` is available on Linux.
+    compile_cuda_kernels(require_cuda);
+}
+
+fn compile_cuda_kernels(require_cuda: bool) {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "linux" {
+        if require_cuda {
+            cuda_fail(
+                true,
+                &format!("CUDA not supported on target_os={target_os}"),
+            );
+        }
         return;
     }
 
@@ -40,8 +61,18 @@ fn main() {
     });
 
     let Some(nvcc) = nvcc_path else {
+        if require_cuda {
+            cuda_fail(true, "nvcc not found in NVCC/PATH/standard CUDA paths");
+        }
         return;
     };
+
+    let cuda_arch = env::var("MOELITH_CUDA_ARCH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "89".to_owned());
+    let gencode_sm = format!("-gencode=arch=compute_{cuda_arch},code=sm_{cuda_arch}");
+    let gencode_ptx = format!("-gencode=arch=compute_{cuda_arch},code=compute_{cuda_arch}");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set"));
     let obj_path = out_dir.join("moelith_cuda_kernels.o");
@@ -56,16 +87,27 @@ fn main() {
             obj_path.to_str().expect("utf8 path"),
             "--compiler-options",
             "-fPIC",
-            "-gencode=arch=compute_89,code=sm_89",
-            "-gencode=arch=compute_89,code=compute_89",
+            &gencode_sm,
+            &gencode_ptx,
         ])
         .status();
 
-    let Ok(st) = status else {
-        return;
-    };
-    if !st.success() {
-        return;
+    match status {
+        Ok(st) if st.success() => {}
+        Ok(st) => {
+            cuda_fail(
+                require_cuda,
+                &format!("nvcc ({nvcc}) exited with status {st} for arch sm_{cuda_arch}"),
+            );
+            return;
+        }
+        Err(err) => {
+            cuda_fail(
+                require_cuda,
+                &format!("failed to spawn nvcc ({nvcc}): {err}"),
+            );
+            return;
+        }
     }
 
     let ar_status = Command::new("ar")
@@ -76,6 +118,10 @@ fn main() {
         ])
         .status();
     if !ar_status.is_ok_and(|s| s.success()) {
+        cuda_fail(
+            require_cuda,
+            "ar rcs failed to archive libmoelith_cuda_kernels.a",
+        );
         return;
     }
 

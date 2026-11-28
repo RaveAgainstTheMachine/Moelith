@@ -5,7 +5,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-> **Status (`v0.5.0` Consolidation Complete):** Moelith is a **working CPU-first conversational inference engine** (verified end-to-end on `Qwen3-4B-Q4_K_M` against pinned `llama.cpp`). GPU-resident CUDA forward dispatch (`v0.6.0`) and `BS2+2` / `TieredKvCache` / AEAD mesh wiring (`v0.7.0`) are staged next.
+> **Status (`v0.6.0` GPU-Resident CUDA Forward Complete):** Moelith is a **working GPU-resident CUDA & hybrid CPU/GPU conversational inference engine** (verified end-to-end on RTX 4090 with `Qwen3-4B-Q4_K_M`: **`103–115 tok/s` decode**, **`140 tok/s` prefill**, **`8.24e-4` KL** vs pinned `llama.cpp` GPU, **`1.94e-12` KL** vs Moelith CPU). `IQ3_S` MoE quant kernels (`v0.6.1`) and `BS2+2` / `TieredKvCache` / AEAD mesh wiring (`v0.7.0`) are staged next.
 
 ---
 
@@ -14,11 +14,11 @@
 | Subsystem | Crate | Current Status | Notes |
 | :--- | :--- | :--- | :--- |
 | **`.mlt` 4096 B Container, GGUF Packer & BPE Tokenizer** | `moelith-format` | **Wired & Verified (`v0.5.0`)** | Streaming O(1)-RAM GGUF → `.mlt`, `SliceKind::Tokenizer` (`MLTTOK01`), 8/8 `llama-tokenize` parity, `minijinja-contrib` chat templates |
-| **3-Tier Virtual Tensor Memory** | `moelith-vtm` | **Wired & Verified** | Linux `io_uring` + `O_DIRECT`, W-TinyLFU RAM slabs, CUDA VRAM slab pool, bounded `16,384`-event trace ring |
-| **CPU Forward Engine & Speculative Coalescing** | `moelith-spec` | **Wired (CPU Only)** | `qwen3`/`qwen3moe` arch-gated forward pass, precomputed `RopeTable`, hard KV limit, `8.24e-4` KL vs `llama.cpp` GPU |
-| **CPU / CUDA / Metal Micro-Kernels** | `moelith-kernels` | **CPU Wired (`rayon`) · CUDA Standalone · Metal Source Only** | Persistent-pool row-parallel C11 CPU kernels + `bytemuck` zero-copy; SM89 CUDA forward wiring in `v0.6.0` |
+| **3-Tier Virtual Tensor Memory** | `moelith-vtm` | **Wired & Verified (`v0.6.0`)** | Linux `io_uring` + `O_DIRECT`, byte-budgeted RAM & `VramBytePool`, RAII `VramTileLease<'a>`, bounded `16,384`-event trace ring |
+| **Hybrid GPU/CPU Forward Engine & Speculative Coalescing** | `moelith-spec` | **Wired & Verified (`v0.6.0`, CPU + CUDA)** | Decoupled `ComputeBackend` (`Auto`/`Cpu`/`Cuda`), `qwen3`/`qwen3moe`, GPU KV cache, device `argmax`, `8.24e-4` KL vs `llama.cpp` GPU (`1.94e-12` CUDA vs CPU) |
+| **CPU / CUDA / Metal Micro-Kernels** | `moelith-kernels` | **CPU + CUDA Wired (`v0.6.0`) · Metal Source Only** | Warp-parallel FP32 `fmaf` CUDA `*_dev` kernels (`F32`/`Q4_K`/`Q6_K`/`RMSNorm`/`RoPE`/`GQA`/`SwiGLU`/`argmax`) + `rayon` C11 CPU fallback |
 | **Lookahead Routing & $\epsilon$-Cache Bias** | `moelith-router` | **Wired (Synthetic Validated)** | Rank-16 `MLTPRB01` probes embedded & auto-loaded; real-checkpoint validation pending |
-| **Inference Daemon (`moelithd`)** | `moelith-server` | **Wired & Verified (`v0.5.0`)** | Real BPE prefill, live per-token SSE streaming, stop strings, `503 Busy`, lock-free `/metrics`, panic-unload recovery |
+| **Inference Daemon (`moelithd`)** | `moelith-server` | **Wired & Verified (`v0.6.0`)** | Real BPE prefill, live per-token GPU/CPU SSE streaming (`103–115 tok/s` RTX 4090), `compute_backend` telemetry, `503 Busy`, panic-unload recovery |
 | **Bit-Sliced Quantization (`BS2+2`)** | `moelith-kernels` | **Standalone Prototype (`v0.7.0`)** | CPU/CUDA kernels & entropy gate verified standalone; packer/forward wiring in `v0.7.0` |
 | **3-Tier 1M+ Landmark KV Cache** | `moelith-kv` | **Standalone Prototype (`v0.7.0`)** | 256K needle recall verified standalone; NVMe spill & attention wiring in `v0.7.0` |
 | **Asymmetric Hardware Mesh (`MLTMESH1`)** | `moelith-mesh` | **Standalone Prototype (`v0.7.0`)** | Bit-exact loopback TCP RPC verified; AEAD auth & scheduler wiring in `v0.7.0` |

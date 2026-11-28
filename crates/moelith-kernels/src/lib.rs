@@ -1,6 +1,8 @@
 //! Compute micro-kernel FFI boundary (CUDA C++/PTX, Metal MSL, CPU C11 SIMD)
 //! and deterministic FP32 reference oracles for numerical parity testing (`AGENTS.md` §3).
 
+pub mod cuda_dev;
+
 use std::borrow::Cow;
 use std::sync::OnceLock;
 

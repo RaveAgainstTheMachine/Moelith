@@ -390,3 +390,528 @@ int32_t moelith_cuda_bs2_fused_gemv_host(
 }
 
 } // extern "C"
+
+/* ============================================================================
+ * Phase 6 (v0.6.0): Persistent Device Memory & Warp-Parallel `*_dev` Kernels
+ * Zero per-call cudaMalloc, zero host-bounce weight copies.
+ * ============================================================================ */
+
+__device__ __forceinline__ float warp_reduce_sum_f32(float val) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+    }
+    return val;
+}
+
+__device__ __forceinline__ double warp_reduce_sum_f64(double val) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+    }
+    return val;
+}
+
+__global__ void head_rms_norm_f32_kernel(
+    float *buf,
+    const float *weight,
+    float eps,
+    size_t n_heads,
+    size_t head_dim
+) {
+    size_t h = (size_t)blockIdx.x;
+    if (h >= n_heads) return;
+    float *row = buf + h * head_dim;
+
+    __shared__ float shared_sum[128];
+    unsigned int tid = threadIdx.x;
+    float local = 0.0f;
+    for (size_t i = tid; i < head_dim; i += blockDim.x) {
+        float v = row[i];
+        local += v * v;
+    }
+    shared_sum[tid] = local;
+    __syncthreads();
+    for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            shared_sum[tid] += shared_sum[tid + stride];
+        }
+        __syncthreads();
+    }
+    float inv_rms = rsqrtf(shared_sum[0] / (float)head_dim + eps);
+    for (size_t i = tid; i < head_dim; i += blockDim.x) {
+        row[i] = row[i] * inv_rms * weight[i];
+    }
+}
+
+__global__ void rope_neox_f32_kernel(
+    float *buf,
+    const float *cos_row,
+    const float *sin_row,
+    size_t n_heads,
+    size_t head_dim
+) {
+    size_t half = head_dim / 2u;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = n_heads * half;
+    if (idx >= total) return;
+    size_t h = idx / half;
+    size_t i = idx % half;
+    float *row = buf + h * head_dim;
+    float x0 = row[i];
+    float x1 = row[i + half];
+    float c = cos_row[i];
+    float s = sin_row[i];
+    row[i] = x0 * c - x1 * s;
+    row[i + half] = x0 * s + x1 * c;
+}
+
+__global__ void axpy_f32_kernel(
+    float *y,
+    const float *x,
+    float alpha,
+    size_t n
+) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        y[i] += alpha * x[i];
+    }
+}
+
+/* 1 warp (32 lanes) per output row, 4 warps (128 threads) per block. */
+__global__ void gemv_f32_warp_kernel(
+    const float *w,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    unsigned int warp_id = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    size_t r = (size_t)blockIdx.x * 4u + warp_id;
+    if (r >= rows) return;
+
+    const float *row = w + r * cols;
+    float acc = 0.0f;
+    for (size_t c = lane; c < cols; c += 32u) {
+        acc = fmaf(row[c], x[c], acc);
+    }
+    acc = warp_reduce_sum_f32(acc);
+    if (lane == 0u) {
+        out[r] = acc;
+    }
+}
+
+/* 1 warp (32 lanes) per output row; all 32 lanes cooperate across each Q4_K superblock. */
+__global__ void dequant_q4_k_gemv_warp_kernel(
+    const uint8_t *blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    unsigned int warp_id = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    size_t r = (size_t)blockIdx.x * 4u + warp_id;
+    if (r >= rows) return;
+
+    size_t blocks_per_row = cols / 256u;
+    const uint8_t *row_ptr = blocks + r * blocks_per_row * 144u;
+
+    float acc = 0.0f;
+    for (size_t b = 0; b < blocks_per_row; ++b) {
+        const uint8_t *blk = row_ptr + b * 144u;
+        __half dh, dminh;
+        memcpy(&dh, blk, sizeof(__half));
+        memcpy(&dminh, blk + 2u, sizeof(__half));
+        float d = __half2float(dh);
+        float dmin = __half2float(dminh);
+        const uint8_t *scales = blk + 4u;
+        const uint8_t *qs = blk + 16u;
+        const float *xb = x + b * 256u;
+
+        int is = 0;
+        size_t x_off = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc1, m1, sc2, m2;
+            cuda_get_scale_min_k4(is, scales, &sc1, &m1);
+            cuda_get_scale_min_k4(is + 1, scales, &sc2, &m2);
+            float d1 = d * (float)sc1;
+            float min1 = dmin * (float)m1;
+            float d2 = d * (float)sc2;
+            float min2 = dmin * (float)m2;
+            const uint8_t *q = qs + (j / 2);
+
+            uint8_t ql = q[lane];
+            float w1 = fmaf(d1, (float)(ql & 0x0Fu), -min1);
+            float w2 = fmaf(d2, (float)(ql >> 4), -min2);
+            acc = fmaf(w1, xb[x_off + lane], acc);
+            acc = fmaf(w2, xb[x_off + 32u + lane], acc);
+            x_off += 64u;
+            is += 2;
+        }
+    }
+    acc = warp_reduce_sum_f32(acc);
+    if (lane == 0u) {
+        out[r] = acc;
+    }
+}
+
+/* 1 warp (32 lanes) per output row; all 32 lanes cooperate across each Q6_K superblock (210B). */
+__global__ void dequant_q6_k_gemv_warp_kernel(
+    const uint8_t *blocks,
+    const float *x,
+    float *out,
+    size_t rows,
+    size_t cols
+) {
+    unsigned int warp_id = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    size_t r = (size_t)blockIdx.x * 4u + warp_id;
+    if (r >= rows) return;
+
+    size_t blocks_per_row = cols / 256u;
+    const uint8_t *row_ptr = blocks + r * blocks_per_row * 210u;
+
+    float acc = 0.0f;
+    unsigned int is = lane >> 4; /* 0 for lanes 0..15, 1 for lanes 16..31 */
+    for (size_t b = 0; b < blocks_per_row; ++b) {
+        const uint8_t *blk = row_ptr + b * 210u;
+        const uint8_t *ql = blk;
+        const uint8_t *qh = blk + 128u;
+        const int8_t *sc = (const int8_t *)(blk + 192u);
+        __half dh;
+        memcpy(&dh, blk + 208u, sizeof(__half));
+        float d = __half2float(dh);
+        const float *xb = x + b * 256u;
+
+        for (size_t n = 0; n < 256u; n += 128u) {
+            const uint8_t *ql_n = ql + (n / 2u);
+            const uint8_t *qh_n = qh + (n / 4u);
+            const int8_t *sc_n = sc + (n / 16u);
+            const float *xn = xb + n;
+
+            uint8_t qh_b = qh_n[lane];
+            uint8_t ql_lo = ql_n[lane];
+            uint8_t ql_hi = ql_n[lane + 32u];
+
+            float q1 = (float)((int)((ql_lo & 0x0Fu) | ((qh_b & 3u) << 4)) - 32);
+            float q2 = (float)((int)((ql_hi & 0x0Fu) | (((qh_b >> 2) & 3u) << 4)) - 32);
+            float q3 = (float)((int)((ql_lo >> 4) | (((qh_b >> 4) & 3u) << 4)) - 32);
+            float q4 = (float)((int)((ql_hi >> 4) | (((qh_b >> 6) & 3u) << 4)) - 32);
+
+            acc = fmaf(d * (float)sc_n[is] * q1, xn[lane], acc);
+            acc = fmaf(d * (float)sc_n[is + 2u] * q2, xn[lane + 32u], acc);
+            acc = fmaf(d * (float)sc_n[is + 4u] * q3, xn[lane + 64u], acc);
+            acc = fmaf(d * (float)sc_n[is + 6u] * q4, xn[lane + 96u], acc);
+        }
+    }
+    acc = warp_reduce_sum_f32(acc);
+    if (lane == 0u) {
+        out[r] = acc;
+    }
+}
+
+/* Single-token GQA decode attention: 1 block (128 threads) per query head, online softmax. */
+__global__ void gqa_attention_f32_kernel(
+    const float *q,
+    const float *k_cache,
+    const float *v_cache,
+    float *out,
+    size_t n_q_heads,
+    size_t n_kv_heads,
+    size_t seq_len,
+    size_t head_dim
+) {
+    size_t qh = (size_t)blockIdx.x;
+    if (qh >= n_q_heads) return;
+
+    size_t group = n_q_heads / n_kv_heads;
+    size_t kvh = qh / group;
+    size_t kv_stride = n_kv_heads * head_dim;
+    const float *q_ptr = q + qh * head_dim;
+    float *o_ptr = out + qh * head_dim;
+    double scale = 1.0 / sqrt((double)head_dim);
+
+    unsigned int tid = threadIdx.x;
+    __shared__ double s_reduce[128];
+    __shared__ double s_max;
+    __shared__ double s_sum;
+
+    double running_max = -1e300;
+    double running_sum = 0.0;
+
+    /* Per-thread accumulator for head_dim elements (supports head_dim <= 512 with 128 threads). */
+    double acc_v[4] = {0.0, 0.0, 0.0, 0.0};
+
+    for (size_t t = 0; t < seq_len; ++t) {
+        const float *k_ptr = k_cache + t * kv_stride + kvh * head_dim;
+        const float *v_ptr = v_cache + t * kv_stride + kvh * head_dim;
+
+        double dot_part = 0.0;
+        for (size_t d = tid; d < head_dim; d += blockDim.x) {
+            dot_part += (double)q_ptr[d] * (double)k_ptr[d];
+        }
+        s_reduce[tid] = dot_part;
+        __syncthreads();
+        for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                s_reduce[tid] += s_reduce[tid + stride];
+            }
+            __syncthreads();
+        }
+        double score = s_reduce[0] * scale;
+
+        double new_max = (score > running_max) ? score : running_max;
+        double rescale = (t == 0) ? 0.0 : exp(running_max - new_max);
+        double p = exp(score - new_max);
+        running_sum = running_sum * rescale + p;
+        running_max = new_max;
+
+        unsigned int slot = 0;
+        for (size_t d = tid; d < head_dim; d += blockDim.x) {
+            acc_v[slot] = acc_v[slot] * rescale + p * (double)v_ptr[d];
+            slot++;
+        }
+    }
+
+    if (tid == 0) {
+        s_max = running_max;
+        s_sum = running_sum;
+    }
+    __syncthreads();
+    (void)s_max;
+    double inv_sum = (s_sum > 0.0) ? (1.0 / s_sum) : 0.0;
+    unsigned int slot = 0;
+    for (size_t d = tid; d < head_dim; d += blockDim.x) {
+        o_ptr[d] = (float)(acc_v[slot] * inv_sum);
+        slot++;
+    }
+}
+
+__global__ void argmax_f32_kernel(
+    const float *logits,
+    uint32_t *out_idx,
+    size_t n
+) {
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_idx[256];
+    unsigned int tid = threadIdx.x;
+
+    float best_v = -3.402823466e+38f;
+    uint32_t best_i = 0u;
+    for (size_t i = tid; i < n; i += blockDim.x) {
+        float v = logits[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = (uint32_t)i;
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+
+    for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            float ov = s_val[tid + stride];
+            uint32_t oi = s_idx[tid + stride];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        *out_idx = s_idx[0];
+    }
+}
+
+extern "C" {
+
+int32_t moelith_cuda_malloc(void **out_ptr, size_t bytes) {
+    if (!out_ptr || bytes == 0) return 1;
+    return (cudaMalloc(out_ptr, bytes) == cudaSuccess) ? 0 : 2;
+}
+
+int32_t moelith_cuda_free(void *ptr) {
+    if (!ptr) return 0;
+    return (cudaFree(ptr) == cudaSuccess) ? 0 : 2;
+}
+
+int32_t moelith_cuda_memcpy_h2d_async(void *dst, const void *src, size_t bytes, void *stream) {
+    if (!dst || !src || bytes == 0) return 1;
+    cudaStream_t st = (cudaStream_t)stream;
+    return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st) == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_memcpy_d2h_async(void *dst, const void *src, size_t bytes, void *stream) {
+    if (!dst || !src || bytes == 0) return 1;
+    cudaStream_t st = (cudaStream_t)stream;
+    return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, st) == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_memcpy_d2d_async(void *dst, const void *src, size_t bytes, void *stream) {
+    if (!dst || !src || bytes == 0) return 1;
+    cudaStream_t st = (cudaStream_t)stream;
+    return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, st) == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_stream_sync(void *stream) {
+    cudaStream_t st = (cudaStream_t)stream;
+    return (cudaStreamSynchronize(st) == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_rms_norm_f32_dev(
+    const float *d_x,
+    const float *d_w,
+    float eps,
+    float *d_out,
+    size_t n,
+    void *stream
+) {
+    if (!d_x || !d_w || !d_out || n == 0) return 1;
+    rms_norm_f32_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(d_x, d_w, eps, d_out, n);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_head_rms_norm_f32_dev(
+    float *d_buf,
+    const float *d_w,
+    float eps,
+    size_t n_heads,
+    size_t head_dim,
+    void *stream
+) {
+    if (!d_buf || !d_w || n_heads == 0 || head_dim == 0) return 1;
+    head_rms_norm_f32_kernel<<<(unsigned int)n_heads, 128, 0, (cudaStream_t)stream>>>(
+        d_buf, d_w, eps, n_heads, head_dim
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_rope_neox_f32_dev(
+    float *d_buf,
+    const float *d_cos_row,
+    const float *d_sin_row,
+    size_t n_heads,
+    size_t head_dim,
+    void *stream
+) {
+    if (!d_buf || !d_cos_row || !d_sin_row || n_heads == 0 || head_dim == 0 || (head_dim % 2u) != 0) {
+        return 1;
+    }
+    size_t total = n_heads * (head_dim / 2u);
+    unsigned int threads = 256u;
+    unsigned int grid = (unsigned int)((total + threads - 1u) / threads);
+    rope_neox_f32_kernel<<<grid, threads, 0, (cudaStream_t)stream>>>(
+        d_buf, d_cos_row, d_sin_row, n_heads, head_dim
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_silu_mul_f32_dev(
+    const float *d_gate,
+    const float *d_up,
+    float *d_out,
+    size_t n,
+    void *stream
+) {
+    if (!d_gate || !d_up || !d_out || n == 0) return 1;
+    unsigned int threads = 256u;
+    unsigned int grid = (unsigned int)((n + threads - 1u) / threads);
+    silu_mul_f32_kernel<<<grid, threads, 0, (cudaStream_t)stream>>>(d_gate, d_up, d_out, n);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_axpy_f32_dev(
+    float *d_y,
+    const float *d_x,
+    float alpha,
+    size_t n,
+    void *stream
+) {
+    if (!d_y || !d_x || n == 0) return 1;
+    unsigned int threads = 256u;
+    unsigned int grid = (unsigned int)((n + threads - 1u) / threads);
+    axpy_f32_kernel<<<grid, threads, 0, (cudaStream_t)stream>>>(d_y, d_x, alpha, n);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_gemv_f32_dev(
+    const float *d_w,
+    const float *d_x,
+    float *d_out,
+    size_t rows,
+    size_t cols,
+    void *stream
+) {
+    if (!d_w || !d_x || !d_out || rows == 0 || cols == 0) return 1;
+    unsigned int grid = (unsigned int)((rows + 3u) / 4u);
+    gemv_f32_warp_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(d_w, d_x, d_out, rows, cols);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_dequant_q4_k_gemv_dev(
+    const uint8_t *d_blocks,
+    const float *d_x,
+    float *d_out,
+    size_t rows,
+    size_t cols,
+    void *stream
+) {
+    if (!d_blocks || !d_x || !d_out || rows == 0 || cols == 0 || (cols % 256u) != 0) return 1;
+    unsigned int grid = (unsigned int)((rows + 3u) / 4u);
+    dequant_q4_k_gemv_warp_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        d_blocks, d_x, d_out, rows, cols
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_dequant_q6_k_gemv_dev(
+    const uint8_t *d_blocks,
+    const float *d_x,
+    float *d_out,
+    size_t rows,
+    size_t cols,
+    void *stream
+) {
+    if (!d_blocks || !d_x || !d_out || rows == 0 || cols == 0 || (cols % 256u) != 0) return 1;
+    unsigned int grid = (unsigned int)((rows + 3u) / 4u);
+    dequant_q6_k_gemv_warp_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        d_blocks, d_x, d_out, rows, cols
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_gqa_attention_f32_dev(
+    const float *d_q,
+    const float *d_k_cache,
+    const float *d_v_cache,
+    float *d_out,
+    size_t n_q_heads,
+    size_t n_kv_heads,
+    size_t seq_len,
+    size_t head_dim,
+    void *stream
+) {
+    if (!d_q || !d_k_cache || !d_v_cache || !d_out || n_q_heads == 0 || n_kv_heads == 0
+        || seq_len == 0 || head_dim == 0 || head_dim > 512u || (n_q_heads % n_kv_heads) != 0) {
+        return 1;
+    }
+    gqa_attention_f32_kernel<<<(unsigned int)n_q_heads, 128, 0, (cudaStream_t)stream>>>(
+        d_q, d_k_cache, d_v_cache, d_out, n_q_heads, n_kv_heads, seq_len, head_dim
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+int32_t moelith_cuda_argmax_f32_dev(
+    const float *d_logits,
+    uint32_t *d_out_idx,
+    size_t n,
+    void *stream
+) {
+    if (!d_logits || !d_out_idx || n == 0) return 1;
+    argmax_f32_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(d_logits, d_out_idx, n);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 3;
+}
+
+} // extern "C"

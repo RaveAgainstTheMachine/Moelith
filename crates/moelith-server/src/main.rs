@@ -11,7 +11,8 @@ use moelith_format::gguf::{GgufFile, GgufValue};
 use moelith_format::verify_mlt_file;
 use moelith_kernels::{SUPPORTED_GEMV_TYPES, SUPPORTED_ROW_TYPES, ggml_type_name};
 use moelith_spec::{
-    BenchPoint, MoeForwardEngine, argmax_token, kl_divergence_logits, run_phase2_pareto_bench,
+    BenchPoint, ComputeBackend, MoeForwardEngine, argmax_token, kl_divergence_logits,
+    run_phase2_pareto_bench,
 };
 use moelith_vtm::{TierBudgets, VtmConfig};
 
@@ -194,7 +195,13 @@ fn top2_stats(logits: &[f32]) -> (u32, f64, f64) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn run_compare_logits(mlt_path: &str, ref_path: &str, ram_mb: usize) -> ExitCode {
+fn run_compare_logits(
+    mlt_path: &str,
+    ref_path: &str,
+    ram_mb: usize,
+    vram_mb: usize,
+    backend: ComputeBackend,
+) -> ExitCode {
     let file = match File::open(ref_path) {
         Ok(f) => f,
         Err(err) => {
@@ -233,21 +240,22 @@ fn run_compare_logits(mlt_path: &str, ref_path: &str, ram_mb: usize) -> ExitCode
 
     let cfg = VtmConfig {
         budgets: TierBudgets {
-            vram_bytes: 0,
+            vram_bytes: vram_mb.saturating_mul(1024 * 1024),
             ram_bytes: ram_mb.saturating_mul(1024 * 1024),
         },
         slot_bytes: None,
         verify_checksums: false,
-        enable_cuda: false,
+        enable_cuda: vram_mb > 0,
         try_mlock: false,
     };
-    let mut engine = match MoeForwardEngine::open(mlt_path, cfg, n_pos + 4) {
+    let mut engine = match MoeForwardEngine::open_with_backend(mlt_path, cfg, n_pos + 4, backend) {
         Ok(e) => e,
         Err(err) => {
             eprintln!("ERROR opening {mlt_path}: {err}");
             return ExitCode::FAILURE;
         }
     };
+    println!("COMPUTE_BACKEND={}", engine.active_backend().as_str());
     if engine.manifest().vocab_size as usize != vocab_size {
         eprintln!(
             "ERROR: vocab mismatch (mlt={}, ref={vocab_size})",
@@ -337,6 +345,8 @@ fn run_eval_tokens(args: &[String]) -> ExitCode {
     let mut compare_path: Option<&str> = None;
     let mut dump_path: Option<&str> = None;
     let mut ram_mb = 8192usize;
+    let mut vram_mb = 0usize;
+    let mut backend = ComputeBackend::Auto;
     let mut positional: Vec<&str> = Vec::new();
     let mut i = 2;
     while i < args.len() {
@@ -355,13 +365,31 @@ fn run_eval_tokens(args: &[String]) -> ExitCode {
                     ram_mb = v;
                 }
             }
+            "--vram-mb" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                    vram_mb = v;
+                }
+            }
+            "--backend" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    match ComputeBackend::parse(s) {
+                        Ok(b) => backend = b,
+                        Err(err) => {
+                            eprintln!("ERROR: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
             other => positional.push(other),
         }
         i += 1;
     }
 
     if let Some(ref_path) = compare_path {
-        return run_compare_logits(path, ref_path, ram_mb);
+        return run_compare_logits(path, ref_path, ram_mb, vram_mb, backend);
     }
 
     let Some(tok_csv) = positional.first().copied() else {
@@ -382,15 +410,20 @@ fn run_eval_tokens(args: &[String]) -> ExitCode {
     }
     let cfg = VtmConfig {
         budgets: TierBudgets {
-            vram_bytes: 0,
+            vram_bytes: vram_mb.saturating_mul(1024 * 1024),
             ram_bytes: ram_mb.saturating_mul(1024 * 1024),
         },
         slot_bytes: None,
         verify_checksums: false,
-        enable_cuda: false,
+        enable_cuda: vram_mb > 0,
         try_mlock: false,
     };
-    let mut engine = match MoeForwardEngine::open(path, cfg, prompt_tokens.len() + n_gen) {
+    let mut engine = match MoeForwardEngine::open_with_backend(
+        path,
+        cfg,
+        prompt_tokens.len() + n_gen,
+        backend,
+    ) {
         Ok(e) => e,
         Err(err) => {
             eprintln!("ERROR opening {path}: {err}");

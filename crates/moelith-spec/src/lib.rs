@@ -1,12 +1,15 @@
 //! Expert-coalesced speculative tree verification, adaptive speculation depth controller,
 //! and Phase 1/2 `MoE` forward engine (RFC-0003 & RFC-0004).
 
+pub mod backend;
 pub mod bench;
 pub mod coalesce;
+pub mod cuda_exec;
 pub mod forward;
 pub mod grammar;
 pub mod spec_decode;
 
+pub use backend::{ComputeBackend, ExecutionPlacement};
 pub use bench::{BenchPoint, kl_divergence_logits, run_phase2_pareto_bench};
 pub use coalesce::{
     CoalescedExpertBatch, CoalescedLayerPlan, ComputePlacement, SpecVerifyOutcome,

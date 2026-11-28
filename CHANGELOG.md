@@ -3,6 +3,14 @@
 All notable changes to **Moelith** are documented in this file.
 This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), enforced automatically across `Cargo.toml`, `include/moelith/c_api.h`, `AGENTS.md`, and `CHANGELOG.md` by `./scripts/preflight.sh`.
 
+## [0.6.0] - 2026-11-28
+
+### Phase 6: GPU-Resident CUDA Forward Path & Decoupled `ComputeBackend` (Milestones 6A–6D)
+- **Build Hardening, RAII `VramTileLease<'a>` & Byte-Budgeted `VramBytePool` (`6A`):** Added `MOELITH_REQUIRE_CUDA=1` fail-fast, explicit `cargo:warning=` diagnostics, and `MOELITH_CUDA_ARCH` (default `89`) to `crates/moelith-kernels/build.rs`. Replaced fixed `max_padded` VRAM/RAM slab thrashing in `VtmEngine` with exact per-tile byte-budgeted `VramBytePool` and `HashMap<TileId, AlignedBuffer>` RAM pool, plus lifetime-safe `VramTileLease<'a>` (`sub_device_ptr` bounds checks, auto-unpin on `Drop`) and `VtmEngine::cuda_stream()`.
+- **Persistent `CudaDeviceBuf<T>` & Warp-Parallel FP32 `*_dev` CUDA Kernels (`6B`):** Added device-pointer allocation/async-transfer primitives and warp-parallel (`1 warp / 32 lanes per row`, FP32 `fmaf` + `__shfl_down_sync`) kernels (`rms_norm_f32_dev`, `head_rms_norm_f32_dev`, `rope_neox_f32_dev`, `silu_mul_f32_dev`, `axpy_f32_dev`, `gemv_f32_dev`, `dequant_q4_k_gemv_dev`, `dequant_q6_k_gemv_dev`, `gqa_attention_f32_dev`, `argmax_f32_dev`) behind narrow `extern "C"` wrappers in `crates/moelith-kernels/src/cuda_dev.rs`.
+- **Decoupled `ComputeBackend`, Hybrid GPU/CPU Forward & Server Telemetry (`6C`):** Introduced `ComputeBackend` (`Auto`, `Cpu`, `Cuda`) and `ExecutionPlacement` (`Local`, `RemoteMesh`) in `moelith-spec`, persistent `CudaForwardState` (GPU scratch, RoPE tables, per-layer GPU KV caches), and device-side `forward_token_argmax` (4-byte D2H transfer) with seamless CPU fallback for RAM-only or non-CUDA-dev quant tiles. Exposed `--backend` / `--vram-mb` in `moelith eval-tokens` and `compute_backend` / `moelith_compute_backend_cuda` in `moelithd` (`/v1/admin/load`, `/v1/models`, `/metrics`).
+- **Real-Checkpoint RTX 4090 Verification & Parity (`6D`):** Verified `Qwen3-4B-Q4_K_M` on RTX 4090 at **`140.34 tok/s` warm prefill** (`237.9×` vs `v0.5.0` CPU) and **`103.33–115.57 tok/s` decode** (`169.4×–189.5×` vs CPU, `TTFT = 146.2 ms`, `0` VRAM evictions in `4096 MiB` VRAM), plus capped-VRAM hybrid streaming (`1536 MiB`, `2,539` evictions, `8.81 tok/s`). Tier-1 teacher-forced parity passed at **`mean_kl = 8.240077e-4` (`< 1e-3`)**, **`13/13` top-1**, **`11/11` clear-margin** vs `llama.cpp` GPU (`docs/benchmarks/tier1-parity-cuda-qwen3-4b.md`) and **`mean_kl = 1.942600e-12`** vs Moelith CPU (`docs/benchmarks/v0.6.0-cuda-qwen3-4b-rtx4090.md`).
+
 ## [0.5.0] - 2026-11-28
 
 ### Phase 5: Consolidation & Real Conversational CPU Inference (Milestones 5A–5C)
