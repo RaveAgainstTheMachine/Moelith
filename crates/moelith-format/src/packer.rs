@@ -59,6 +59,10 @@ pub struct MltManifest {
     pub expert_ffn_dim: u32,
     #[serde(default)]
     pub vocab_size: u32,
+    #[serde(default)]
+    pub context_length: u32,
+    #[serde(default)]
+    pub norm_topk_prob: Option<bool>,
     #[serde(default = "default_rope_freq_base")]
     pub rope_freq_base: f32,
     #[serde(default = "default_rms_norm_eps")]
@@ -324,6 +328,15 @@ fn build_manifest(
         .and_then(|t| t.dims.get(1).copied())
         .unwrap_or(0) as u32;
 
+    let context_length = gguf
+        .metadata
+        .get(&format!("{arch}.context_length"))
+        .and_then(crate::gguf::GgufValue::as_u64)
+        .unwrap_or(0) as u32;
+    let norm_topk_prob = gguf
+        .metadata
+        .get(&format!("{arch}.expert_weights_norm"))
+        .and_then(crate::gguf::GgufValue::as_bool);
     let rope_freq_base = get_f32("rope.freq_base", default_rope_freq_base());
     let rms_norm_eps = get_f32("attention.layer_norm_rms_epsilon", default_rms_norm_eps());
 
@@ -340,6 +353,8 @@ fn build_manifest(
         head_dim,
         expert_ffn_dim,
         vocab_size,
+        context_length,
+        norm_topk_prob,
         rope_freq_base,
         rms_norm_eps,
         tiles: manifest_tiles,
@@ -374,6 +389,7 @@ fn stream_tile_payload<W: Write>(
 
 /// Streams a GGUF v2/v3 file into a strictly 4096B-aligned RFC-0001 `.mlt` container
 /// with real per-tile SHA-256 checksums and O(1) RAM overhead.
+#[allow(clippy::too_many_lines)]
 pub fn pack_gguf_to_mlt(
     input_path: impl AsRef<Path>,
     output_path: impl AsRef<Path>,
@@ -384,6 +400,12 @@ pub fn pack_gguf_to_mlt(
     for t in &gguf.tensors {
         classify_tensor(t, gguf.data_offset, opts.max_layers, &mut grouped);
     }
+
+    let tokenizer_bytes = gguf
+        .extract_tokenizer(&input_path)?
+        .map(|td| td.to_tile_bytes())
+        .transpose()?;
+    let total_tiles = grouped.len() + usize::from(tokenizer_bytes.is_some());
 
     let (manifest, expert_tiles, dense_tiles) = build_manifest(&gguf, &grouped)?;
     let manifest_json = serde_json::to_string(&manifest)
@@ -396,7 +418,7 @@ pub fn pack_gguf_to_mlt(
         .ok_or_else(|| MoelithError::InvalidFormat("manifest size overflow".into()))?
         .max(align);
     let directory_offset = manifest_offset + manifest_padded;
-    let dir_bytes = (grouped.len() as u64) * (TILE_ENTRY_SIZE as u64);
+    let dir_bytes = (total_tiles as u64) * (TILE_ENTRY_SIZE as u64);
     let dir_padded = align_up(dir_bytes, align)
         .ok_or_else(|| MoelithError::InvalidFormat("directory size overflow".into()))?
         .max(align);
@@ -413,7 +435,7 @@ pub fn pack_gguf_to_mlt(
         manifest_offset,
         manifest_len: manifest_bytes.len() as u64,
         directory_offset,
-        tile_count: grouped.len() as u64,
+        tile_count: total_tiles as u64,
         probes_offset: 0,
         probes_len: 0,
     };
@@ -424,7 +446,7 @@ pub fn pack_gguf_to_mlt(
     write_zero_pad(&mut writer, dir_padded)?;
 
     let mut copy_buf = vec![0u8; STREAM_BUF_BYTES];
-    let mut entries = Vec::with_capacity(grouped.len());
+    let mut entries = Vec::with_capacity(total_tiles);
     let mut cursor = payload_start;
     let mut total_payload_bytes = 0u64;
 
@@ -440,6 +462,33 @@ pub fn pack_gguf_to_mlt(
             expert_id: key.expert_id,
             slice_kind: SliceKind::try_from(key.slice_kind)?,
             quant_type: QuantType::try_from(m_tile.quant_type)?,
+            file_offset: cursor,
+            byte_len: tile_byte_len,
+            padded_len,
+            sha256: digest,
+        });
+
+        total_payload_bytes = total_payload_bytes
+            .checked_add(tile_byte_len)
+            .ok_or_else(|| MoelithError::InvalidFormat("total payload overflow".into()))?;
+        cursor = cursor
+            .checked_add(padded_len)
+            .ok_or_else(|| MoelithError::InvalidFormat("container size overflow".into()))?;
+    }
+
+    if let Some(tok_payload) = tokenizer_bytes {
+        let tile_byte_len = tok_payload.len() as u64;
+        let padded_len = align_up(tile_byte_len, align)
+            .ok_or_else(|| MoelithError::InvalidFormat("tokenizer padded_len overflow".into()))?;
+        let digest: [u8; 32] = Sha256::digest(&tok_payload).into();
+        writer.write_all(&tok_payload)?;
+        write_zero_pad(&mut writer, padded_len - tile_byte_len)?;
+
+        entries.push(TileEntry {
+            layer_id: TileId::GLOBAL_LAYER,
+            expert_id: TileId::DENSE_EXPERT,
+            slice_kind: SliceKind::Tokenizer,
+            quant_type: QuantType::Mixed,
             file_offset: cursor,
             byte_len: tile_byte_len,
             padded_len,
@@ -636,4 +685,35 @@ pub fn embed_probes_into_mlt(
         manifest_json: orig_index.manifest_json,
         tiles: new_entries,
     })
+}
+
+/// Reads and SHA-256 verifies the embedded RFC-0001 §2.4 `SliceKind::Tokenizer` (`MLTTOK01`)
+/// tile from `mlt_path`, returning `Ok(None)` if the container does not include one.
+pub fn read_mlt_tokenizer(
+    mlt_path: impl AsRef<Path>,
+) -> Result<Option<crate::tokenizer::BpeTokenizer>> {
+    let mut f = File::open(&mlt_path)?;
+    let mut br = BufReader::new(&mut f);
+    let index = read_mlt_index(&mut br)?;
+    let Some(entry) = index
+        .tiles
+        .iter()
+        .find(|e| e.slice_kind == SliceKind::Tokenizer)
+    else {
+        return Ok(None);
+    };
+    let len = usize::try_from(entry.byte_len)
+        .map_err(|_| MoelithError::InvalidFormat("tokenizer tile length overflow".into()))?;
+    let mut payload = vec![0u8; len];
+    br.seek(SeekFrom::Start(entry.file_offset))?;
+    br.read_exact(&mut payload)?;
+
+    let actual: [u8; 32] = Sha256::digest(&payload).into();
+    if actual != entry.sha256 {
+        return Err(MoelithError::ChecksumMismatch {
+            tile: entry.tile_id(),
+        });
+    }
+    let data = crate::tokenizer::TokenizerData::from_tile_bytes(&payload)?;
+    Ok(Some(crate::tokenizer::BpeTokenizer::from_data(data)?))
 }

@@ -5,7 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytemuck = "1"
 moelith-core = { path = "../moelith-core" }
+rayon = "1"
 
 [build-dependencies]
 cc = "1.2"

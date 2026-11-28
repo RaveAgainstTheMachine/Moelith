@@ -78,21 +78,32 @@ impl LayerKvCache {
         }
     }
 
-    /// Writes `k` and `v` vectors for token position `pos` (wrapping cleanly at `max_seq_len`).
-    pub fn write(&mut self, pos: usize, k: &[f32], v: &[f32]) {
+    /// Writes `k` and `v` vectors for token position `pos`.
+    ///
+    /// Returns an error if `pos >= max_seq_len` (no silent wrap-around that would evict
+    /// BOS/attention sinks or corrupt `truncate()` on speculative rewind).
+    pub fn write(&mut self, pos: usize, k: &[f32], v: &[f32]) -> moelith_core::Result<()> {
         let stride = self.n_kv_heads * self.head_dim;
-        debug_assert_eq!(k.len(), stride);
-        debug_assert_eq!(v.len(), stride);
-        if self.max_seq_len == 0 {
-            return;
+        if k.len() != stride || v.len() != stride {
+            return Err(moelith_core::MoelithError::InvalidArg(format!(
+                "KV write vector length mismatch: expected {stride}, got ({}, {})",
+                k.len(),
+                v.len()
+            )));
         }
-        let slot = pos % self.max_seq_len;
-        let off = slot * stride;
+        if pos >= self.max_seq_len {
+            return Err(moelith_core::MoelithError::InvalidArg(format!(
+                "KV cache context length exceeded: pos={pos} >= max_seq_len={}",
+                self.max_seq_len
+            )));
+        }
+        let off = pos * stride;
         self.k_buf[off..off + stride].copy_from_slice(k);
         self.v_buf[off..off + stride].copy_from_slice(v);
         if pos + 1 > self.seq_len {
-            self.seq_len = (pos + 1).min(self.max_seq_len);
+            self.seq_len = pos + 1;
         }
+        Ok(())
     }
 
     pub fn k_active(&self) -> &[f32] {
@@ -113,5 +124,30 @@ mod tests {
         let a = LandmarkSig(0b1010_1100);
         let b = LandmarkSig(0b1001_1100);
         assert_eq!(a.hamming_distance(b), 2);
+    }
+
+    #[test]
+    fn layer_kv_cache_enforces_hard_limit_and_truncate_semantics() {
+        let mut kv = LayerKvCache::new(2, 4, 3);
+        let stride = 8;
+        for pos in 0..3 {
+            let k = vec![pos as f32 + 1.0; stride];
+            let v = vec![pos as f32 + 10.0; stride];
+            kv.write(pos, &k, &v).unwrap();
+        }
+        assert_eq!(kv.seq_len(), 3);
+        // Writing at pos == max_seq_len must fail rather than silently overwriting BOS/sinks.
+        let err = kv.write(3, &vec![99.0; stride], &vec![99.0; stride]);
+        assert!(err.is_err());
+        assert_eq!(kv.k_active()[0], 1.0); // BOS slot untouched.
+
+        // Truncate rewinds seq_len cleanly and allows subsequent writes in bounds.
+        kv.truncate(1);
+        assert_eq!(kv.seq_len(), 1);
+        assert_eq!(kv.k_active().len(), stride);
+        kv.write(1, &vec![42.0; stride], &vec![43.0; stride])
+            .unwrap();
+        assert_eq!(kv.seq_len(), 2);
+        assert_eq!(kv.k_active()[stride], 42.0);
     }
 }

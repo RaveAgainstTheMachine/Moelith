@@ -2,6 +2,7 @@
 
 pub mod gguf;
 pub mod packer;
+pub mod tokenizer;
 
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -9,8 +10,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use moelith_core::{MoelithError, QuantType, Result, SliceKind, TILE_ALIGNMENT, TileId, align_up};
 pub use packer::{
     ManifestSubTensor, ManifestTile, MltManifest, PackOptions, PackSummary, embed_probes_into_mlt,
-    pack_gguf_to_mlt, read_mlt_probes, verify_mlt_file,
+    pack_gguf_to_mlt, read_mlt_probes, read_mlt_tokenizer, verify_mlt_file,
 };
+pub use tokenizer::{BpeTokenizer, ChatMessageInput, TOKENIZER_TILE_MAGIC, TokenizerData};
 
 pub const MLT_MAGIC: [u8; 8] = *b"MOELITH\0";
 pub const MLT_FORMAT_VERSION: u16 = 1;

@@ -36,6 +36,8 @@ pub enum SliceKind {
     NgramTable = 3,
     /// Vision encoder or multimodal projection weights.
     Vision = 4,
+    /// Embedded tokenizer vocabulary, merges, special tokens, and chat template (`MLTTOK01`).
+    Tokenizer = 5,
 }
 
 impl TryFrom<u8> for SliceKind {
@@ -48,6 +50,7 @@ impl TryFrom<u8> for SliceKind {
             2 => Ok(Self::Dense),
             3 => Ok(Self::NgramTable),
             4 => Ok(Self::Vision),
+            5 => Ok(Self::Tokenizer),
             _ => Err(MoelithError::InvalidFormat(format!(
                 "unknown slice_kind byte: {value}"
             ))),

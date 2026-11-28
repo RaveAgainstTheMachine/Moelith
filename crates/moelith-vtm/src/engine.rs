@@ -87,6 +87,9 @@ impl RamSlabPool {
     }
 }
 
+/// Hard cap on in-memory VTM trace ring events (prevents unbounded heap growth in long-running daemons).
+pub const MAX_TRACE_RING_EVENTS: usize = 16_384;
+
 /// Deterministic 3-tier Virtual Tensor Memory engine backed by a real `.mlt` file.
 #[derive(Debug)]
 pub struct VtmEngine {
@@ -102,6 +105,7 @@ pub struct VtmEngine {
     verify_checksums: bool,
     started_at: Instant,
     trace_ring: Vec<TraceEvent>,
+    trace_cursor: usize,
     stats: VtmStats,
 }
 
@@ -165,7 +169,8 @@ impl VtmEngine {
             sketch: WTinyLfuSketch::new(2048),
             verify_checksums: cfg.verify_checksums,
             started_at: Instant::now(),
-            trace_ring: Vec::new(),
+            trace_ring: Vec::with_capacity(MAX_TRACE_RING_EVENTS.min(1024)),
+            trace_cursor: 0,
             stats,
         })
     }
@@ -183,13 +188,19 @@ impl VtmEngine {
     }
 
     fn emit_trace(&mut self, tile: TileId, tier: MemoryTier, bytes: u64, hit: bool) {
-        self.trace_ring.push(TraceEvent {
+        let ev = TraceEvent {
             timestamp_ns: self.started_at.elapsed().as_nanos() as u64,
             tile,
             tier,
             bytes,
             hit,
-        });
+        };
+        if self.trace_ring.len() < MAX_TRACE_RING_EVENTS {
+            self.trace_ring.push(ev);
+        } else {
+            self.trace_ring[self.trace_cursor] = ev;
+            self.trace_cursor = (self.trace_cursor + 1) % MAX_TRACE_RING_EVENTS;
+        }
     }
 
     fn lookup_entry(&self, tile: TileId) -> Result<TileEntry> {

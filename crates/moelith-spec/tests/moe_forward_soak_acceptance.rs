@@ -280,7 +280,7 @@ fn qwen3_moe_1000_token_capped_vram_soak_and_determinism() {
     };
 
     let mut engine =
-        MoeForwardEngine::open(&mlt_path, cfg, 128).expect("open MoeForwardEngine must succeed");
+        MoeForwardEngine::open(&mlt_path, cfg, 1024).expect("open MoeForwardEngine must succeed");
     assert_eq!(engine.vtm_stats().ram_slots, 4);
     if engine.vtm_stats().cuda_active {
         assert_eq!(engine.vtm_stats().vram_slots, 2);

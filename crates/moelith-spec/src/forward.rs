@@ -7,7 +7,7 @@ use std::path::Path;
 use moelith_core::{MemoryTier, MoelithError, Result, SliceKind, TileId};
 use moelith_format::{ManifestSubTensor, MltManifest, read_mlt_probes};
 use moelith_kernels::{
-    cpu_gqa_attention_f32, cpu_rms_norm_f32, cpu_rope_f32, cpu_silu_mul_f32, dequant_ggml_row,
+    bytes_as_f32_cow, cpu_gqa_attention_f32, cpu_rms_norm_f32, cpu_silu_mul_f32, dequant_ggml_row,
     gemm_ggml_bytes, gemv_ggml_bytes, softmax_inplace_f32,
 };
 use moelith_kv::LayerKvCache;
@@ -87,6 +87,76 @@ impl ScratchBuffers {
     }
 }
 
+/// Precomputed `NeoX` `RoPE` `cos`/`sin` table (`[max_seq_len * (head_dim / 2)]`) so hot-path
+/// inference never recomputes `pow`/`cos`/`sin` per head per token.
+#[derive(Debug)]
+struct RopeTable {
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    half_dim: usize,
+    max_seq_len: usize,
+}
+
+impl RopeTable {
+    fn new(max_seq_len: usize, head_dim: usize, freq_base: f32) -> Self {
+        let half = head_dim / 2;
+        let mut inv_freq = Vec::with_capacity(half);
+        let base = f64::from(freq_base);
+        for i in 0..half {
+            let exp = (2.0 * (i as f64)) / (head_dim as f64);
+            inv_freq.push(base.powf(-exp));
+        }
+        let mut cos = vec![0.0f32; max_seq_len * half];
+        let mut sin = vec![0.0f32; max_seq_len * half];
+        for pos in 0..max_seq_len {
+            let p = pos as f64;
+            let row = pos * half;
+            for i in 0..half {
+                let angle = p * inv_freq[i];
+                cos[row + i] = angle.cos() as f32;
+                sin[row + i] = angle.sin() as f32;
+            }
+        }
+        Self {
+            cos,
+            sin,
+            half_dim: half,
+            max_seq_len,
+        }
+    }
+
+    fn apply_neox(
+        &self,
+        buf: &mut [f32],
+        n_heads: usize,
+        head_dim: usize,
+        pos: usize,
+    ) -> Result<()> {
+        if pos >= self.max_seq_len {
+            return Err(MoelithError::InvalidArg(format!(
+                "RoPE position {pos} exceeds max_seq_len {}",
+                self.max_seq_len
+            )));
+        }
+        let half = self.half_dim;
+        let row = pos * half;
+        let c_row = &self.cos[row..row + half];
+        let s_row = &self.sin[row..row + half];
+        for h in 0..n_heads {
+            let base = h * head_dim;
+            for i in 0..half {
+                let x0 = buf[base + i];
+                let x1 = buf[base + i + half];
+                let c = c_row[i];
+                let s = s_row[i];
+                buf[base + i] = x0 * c - x1 * s;
+                buf[base + i + half] = x0 * s + x1 * c;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Full single-token `MoE` transformer forward engine backed by 3-tier `VtmEngine`.
 #[derive(Debug)]
 pub struct MoeForwardEngine {
@@ -94,6 +164,8 @@ pub struct MoeForwardEngine {
     manifest: MltManifest,
     tile_tensors: HashMap<TileId, Vec<ManifestSubTensor>>,
     kv_caches: Vec<LayerKvCache>,
+    rope_table: RopeTable,
+    max_seq_len: usize,
     scratch: ScratchBuffers,
     promote_hot_to_vram: bool,
     probe_bank: Option<ProbeBank>,
@@ -101,7 +173,7 @@ pub struct MoeForwardEngine {
 }
 
 impl MoeForwardEngine {
-    /// Opens a `.mlt` model and initializes `VtmEngine`, KV caches, and scratch buffers.
+    /// Opens a `.mlt` model and initializes `VtmEngine`, KV caches, `RoPE` table, and scratch buffers.
     pub fn open(path: impl AsRef<Path>, vtm_cfg: VtmConfig, max_seq_len: usize) -> Result<Self> {
         let vtm = VtmEngine::open(path.as_ref(), vtm_cfg)?;
         let probe_bank = match read_mlt_probes(path.as_ref())? {
@@ -110,6 +182,15 @@ impl MoeForwardEngine {
         };
         let manifest: MltManifest = serde_json::from_str(&vtm.index().manifest_json)
             .map_err(|e| MoelithError::InvalidFormat(format!("invalid .mlt manifest json: {e}")))?;
+
+        // Explicit architecture gate: MoE routing currently implements Qwen3 softmax-then-top-k
+        // without shared experts. Reject other architectures loudly instead of silently wrong logits.
+        if !matches!(manifest.arch.as_str(), "qwen3" | "qwen3moe") {
+            return Err(MoelithError::Unsupported(format!(
+                "unsupported architecture '{}': only 'qwen3' and 'qwen3moe' are currently verified",
+                manifest.arch
+            )));
+        }
 
         if manifest.hidden_size == 0
             || manifest.head_count == 0
@@ -128,15 +209,21 @@ impl MoeForwardEngine {
             tile_tensors.insert(TileId::new(t.layer_id, t.expert_id, sk), t.tensors.clone());
         }
 
+        let capped_seq = max_seq_len.max(1);
         let kv_caches = (0..manifest.layer_count)
             .map(|_| {
                 LayerKvCache::new(
                     manifest.head_count_kv as usize,
                     manifest.head_dim as usize,
-                    max_seq_len.max(1),
+                    capped_seq,
                 )
             })
             .collect();
+        let rope_table = RopeTable::new(
+            capped_seq,
+            manifest.head_dim as usize,
+            manifest.rope_freq_base,
+        );
 
         let scratch = ScratchBuffers::new(&manifest);
         let promote_hot_to_vram = vtm.stats().cuda_active;
@@ -146,11 +233,17 @@ impl MoeForwardEngine {
             manifest,
             tile_tensors,
             kv_caches,
+            rope_table,
+            max_seq_len: capped_seq,
             scratch,
             promote_hot_to_vram,
             probe_bank,
             lookahead_stats: LookaheadRecallStats::default(),
         })
+    }
+
+    pub const fn max_seq_len(&self) -> usize {
+        self.max_seq_len
     }
 
     /// Attaches a calibrated RFC-0003 [`ProbeBank`] for lookahead expert prefetching.
@@ -501,23 +594,13 @@ impl MoeForwardEngine {
                     if let Some(w) = &kn_w {
                         apply_head_rms_norm(&mut self.scratch.k, kv_heads, head_dim, w, eps)?;
                     }
-                    cpu_rope_f32(
-                        &mut self.scratch.q,
-                        q_heads,
-                        head_dim,
-                        pos as u32,
-                        self.manifest.rope_freq_base,
-                    )?;
-                    cpu_rope_f32(
-                        &mut self.scratch.k,
-                        kv_heads,
-                        head_dim,
-                        pos as u32,
-                        self.manifest.rope_freq_base,
-                    )?;
+                    self.rope_table
+                        .apply_neox(&mut self.scratch.q, q_heads, head_dim, pos)?;
+                    self.rope_table
+                        .apply_neox(&mut self.scratch.k, kv_heads, head_dim, pos)?;
 
                     let kv = &mut self.kv_caches[layer_id as usize];
-                    kv.write(pos, &self.scratch.k, &self.scratch.v);
+                    kv.write(pos, &self.scratch.k, &self.scratch.v)?;
                     cpu_gqa_attention_f32(
                         &self.scratch.q,
                         kv.k_active(),
@@ -870,23 +953,13 @@ impl MoeForwardEngine {
                 apply_head_rms_norm(&mut self.scratch.k, kv_heads, head_dim, &kn_w, eps)?;
             }
 
-            cpu_rope_f32(
-                &mut self.scratch.q,
-                q_heads,
-                head_dim,
-                pos as u32,
-                self.manifest.rope_freq_base,
-            )?;
-            cpu_rope_f32(
-                &mut self.scratch.k,
-                kv_heads,
-                head_dim,
-                pos as u32,
-                self.manifest.rope_freq_base,
-            )?;
+            self.rope_table
+                .apply_neox(&mut self.scratch.q, q_heads, head_dim, pos)?;
+            self.rope_table
+                .apply_neox(&mut self.scratch.k, kv_heads, head_dim, pos)?;
 
             let kv = &mut self.kv_caches[layer_id as usize];
-            kv.write(pos, &self.scratch.k, &self.scratch.v);
+            kv.write(pos, &self.scratch.k, &self.scratch.v)?;
             cpu_gqa_attention_f32(
                 &self.scratch.q,
                 kv.k_active(),
@@ -1125,18 +1198,8 @@ fn sub_slice<'a>(tile_bytes: &'a [u8], spec: &ManifestSubTensor) -> Result<&'a [
     Ok(&tile_bytes[start..end])
 }
 
-fn bytes_to_f32_vec(bytes: &[u8]) -> Result<Vec<f32>> {
-    if !bytes.len().is_multiple_of(4) {
-        return Err(MoelithError::InvalidFormat(
-            "F32 tensor byte len not multiple of 4".into(),
-        ));
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect())
+fn bytes_to_f32_vec(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [f32]>> {
+    bytes_as_f32_cow(bytes)
 }
 
 fn apply_head_rms_norm(

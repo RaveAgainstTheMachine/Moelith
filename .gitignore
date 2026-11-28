@@ -18,6 +18,7 @@
 *.mlt
 *.mlt.usage
 *.gguf
+!crates/moelith-format/tests/fixtures/qwen3_vocab_only.gguf
 *.safetensors
 *.bin
 *.pt

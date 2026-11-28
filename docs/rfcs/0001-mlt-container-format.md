@@ -53,7 +53,7 @@ Offset 0x1000  ├────────────────────�
 | :--- | :--- | :--- | :--- |
 | `0` | `2` | `layer_id` | Transformer layer index (`0xFFFF` for global embeddings/head/vision) |
 | `2` | `2` | `expert_id` | Routed expert index (`0xFFFF` for dense/shared weights) |
-| `4` | `1` | `slice_kind` | `0 = Base`, `1 = Delta`, `2 = Dense`, `3 = NgramTable`, `4 = Vision` |
+| `4` | `1` | `slice_kind` | `0 = Base`, `1 = Delta`, `2 = Dense`, `3 = NgramTable`, `4 = Vision`, `5 = Tokenizer` |
 | `5` | `1` | `quant_type` | `0 = FP16`, `1 = BF16`, `2 = FP8_E4M3`, `3 = Q4_K`, `4 = IQ3_S`, `5 = IQ2_XS`, `6 = BS2_BASE`, `7 = BS2_DELTA`, `8 = F32`, `9 = Q8_0`, `10 = Q6_K`, `11 = Q5_K`, `12 = Q4_0`, `13 = TQ1_0`, `254 = Mixed` (composite tile; per-subtensor dtypes in manifest) |
 | `6` | `2` | `reserved` | Must be `0` |
 | `8` | `8` | `file_offset` | **Must be a multiple of `tile_alignment` (`4096`)** |
@@ -74,6 +74,13 @@ To enable **single-IOP NVMe fetching** of an entire expert (`ffn_gate` + `ffn_up
   - `byte_len`: exact byte length of the sub-tensor within the tile
 
 When all sub-tensors in a tile share the same `QuantType`, `TileEntry.quant_type` stores that type; otherwise `TileEntry.quant_type = 254` (`Mixed`).
+
+### 2.4 Embedded Tokenizer Tile (`SliceKind::Tokenizer = 5`, `MLTTOK01`)
+
+To keep `MltManifest` JSON compact and fast to parse while making `.mlt` containers fully self-contained for conversational inference, tokenizer metadata extracted from GGUF is stored as a dedicated `4096 B`-aligned, SHA-256-verified tile at `(layer_id = 0xFFFF, expert_id = 0xFFFF, slice_kind = 5, quant_type = 254)`:
+- Bytes `[0..8]`: ASCII magic `"MLTTOK01"`
+- Bytes `[8..byte_len]`: UTF-8 JSON `TokenizerData` preserving `model`, `pre`, `tokens`, `merges`, `scores`, `token_type`, `bos_token_id`, `eos_token_id`, `pad_token_id`, `add_bos_token`, `add_eos_token`, and model-provided `chat_template`.
+- Backward-compatible with `format_version = 1`: readers that ignore `SliceKind::Tokenizer` continue to load weight tiles unchanged.
 
 ## 3. Companion `.mlt.usage` Sidecar
 

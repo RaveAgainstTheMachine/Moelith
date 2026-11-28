@@ -120,7 +120,7 @@ fn sample_tensors() -> Vec<GgufTensorSpec> {
 
 fn assert_packed_invariants(mlt_path: &PathBuf, tensors: &[GgufTensorSpec]) {
     let index = verify_mlt_file(mlt_path, true).expect("verify_mlt_file must pass");
-    assert_eq!(index.tiles.len(), 5);
+    assert_eq!(index.tiles.len(), 6);
 
     let align = u64::from(TILE_ALIGNMENT);
     for entry in &index.tiles {
@@ -144,7 +144,8 @@ fn assert_packed_invariants(mlt_path: &PathBuf, tensors: &[GgufTensorSpec]) {
     assert_eq!(manifest.gguf_version, 3);
     assert_eq!(manifest.layer_count, 1);
     assert_eq!(manifest.expert_count, 3);
-    assert_eq!(manifest.tiles.len(), index.tiles.len());
+    // 5 weight tiles in manifest + 1 embedded SliceKind::Tokenizer tile in directory.
+    assert_eq!(manifest.tiles.len() + 1, index.tiles.len());
 
     let mut mlt_file = File::open(mlt_path).expect("open mlt for parity check");
     let expert_src = &tensors[3].data;
@@ -222,7 +223,7 @@ fn pack_gguf_v3_and_reject_corruption_and_truncation() {
     )
     .expect("pack_gguf_to_mlt must succeed");
 
-    assert_eq!(summary.tiles_written, 5);
+    assert_eq!(summary.tiles_written, 6);
     assert_eq!(summary.expert_tiles, 3);
     assert_eq!(summary.dense_tiles, 2);
 

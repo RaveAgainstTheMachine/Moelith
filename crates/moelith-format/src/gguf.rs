@@ -27,10 +27,12 @@ pub enum GgufValue {
     Bool(bool),
     String(String),
     Array(Vec<GgufValue>),
-    /// Large array (e.g. tokenizer vocabulary) skipped on parse to keep RAM usage O(1).
+    /// Large array (e.g. tokenizer vocabulary) skipped on parse to keep RAM usage O(1),
+    /// retaining `file_offset` for on-demand extraction.
     LargeArray {
         elem_type: u32,
         len: u64,
+        file_offset: u64,
     },
     U64(u64),
     I64(i64),
@@ -46,6 +48,13 @@ impl GgufValue {
             Self::U64(v) => Some(v),
             Self::I32(v) if v >= 0 => Some(v as u64),
             Self::I64(v) if v >= 0 => Some(v as u64),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Self::Bool(v) => Some(v),
             _ => None,
         }
     }
@@ -270,6 +279,162 @@ impl GgufFile {
             .and_then(GgufValue::as_str)
             .unwrap_or("unknown")
     }
+
+    /// Reads full tokenizer metadata arrays lazily from `path` using recorded `LargeArray` offsets.
+    pub fn extract_tokenizer(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<Option<crate::tokenizer::TokenizerData>> {
+        if !self.metadata.contains_key("tokenizer.ggml.tokens") {
+            return Ok(None);
+        }
+        let mut br = BufReader::new(File::open(path)?);
+        let tokens = read_string_array_meta(&self.metadata, "tokenizer.ggml.tokens", &mut br)?;
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let merges = read_string_array_meta(&self.metadata, "tokenizer.ggml.merges", &mut br)?;
+        let scores = read_f32_array_meta(&self.metadata, "tokenizer.ggml.scores", &mut br)?;
+        let token_type = read_i32_array_meta(&self.metadata, "tokenizer.ggml.token_type", &mut br)?;
+
+        Ok(Some(crate::tokenizer::TokenizerData {
+            model: self
+                .metadata
+                .get("tokenizer.ggml.model")
+                .and_then(GgufValue::as_str)
+                .unwrap_or("gpt2")
+                .to_owned(),
+            pre: self
+                .metadata
+                .get("tokenizer.ggml.pre")
+                .and_then(GgufValue::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            tokens,
+            merges,
+            scores,
+            token_type,
+            bos_token_id: self
+                .metadata
+                .get("tokenizer.ggml.bos_token_id")
+                .and_then(GgufValue::as_u64)
+                .map(|v| v as u32),
+            eos_token_id: self
+                .metadata
+                .get("tokenizer.ggml.eos_token_id")
+                .and_then(GgufValue::as_u64)
+                .map(|v| v as u32),
+            pad_token_id: self
+                .metadata
+                .get("tokenizer.ggml.padding_token_id")
+                .and_then(GgufValue::as_u64)
+                .map(|v| v as u32),
+            add_bos_token: self
+                .metadata
+                .get("tokenizer.ggml.add_bos_token")
+                .and_then(GgufValue::as_bool),
+            add_eos_token: self
+                .metadata
+                .get("tokenizer.ggml.add_eos_token")
+                .and_then(GgufValue::as_bool),
+            chat_template: self
+                .metadata
+                .get("tokenizer.chat_template")
+                .and_then(GgufValue::as_str)
+                .map(str::to_owned),
+        }))
+    }
+}
+
+fn read_string_array_meta<R: Read + Seek>(
+    metadata: &BTreeMap<String, GgufValue>,
+    key: &str,
+    r: &mut R,
+) -> Result<Vec<String>> {
+    match metadata.get(key) {
+        Some(GgufValue::Array(items)) => Ok(items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()),
+        Some(GgufValue::LargeArray {
+            elem_type: 8,
+            len,
+            file_offset,
+        }) => {
+            r.seek(SeekFrom::Start(*file_offset))?;
+            let n = usize::try_from(*len)
+                .map_err(|_| MoelithError::InvalidFormat("GGUF string array overflow".into()))?;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push(read_gguf_string(r)?);
+            }
+            Ok(out)
+        }
+        None | Some(_) => Ok(Vec::new()),
+    }
+}
+
+fn read_f32_array_meta<R: Read + Seek>(
+    metadata: &BTreeMap<String, GgufValue>,
+    key: &str,
+    r: &mut R,
+) -> Result<Vec<f32>> {
+    match metadata.get(key) {
+        Some(GgufValue::Array(items)) => Ok(items
+            .iter()
+            .filter_map(|v| match *v {
+                GgufValue::F32(f) => Some(f),
+                _ => None,
+            })
+            .collect()),
+        Some(GgufValue::LargeArray {
+            elem_type: 6,
+            len,
+            file_offset,
+        }) => {
+            r.seek(SeekFrom::Start(*file_offset))?;
+            let n = usize::try_from(*len)
+                .map_err(|_| MoelithError::InvalidFormat("GGUF f32 array overflow".into()))?;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push(f32::from_bits(read_u32(r)?));
+            }
+            Ok(out)
+        }
+        None | Some(_) => Ok(Vec::new()),
+    }
+}
+
+fn read_i32_array_meta<R: Read + Seek>(
+    metadata: &BTreeMap<String, GgufValue>,
+    key: &str,
+    r: &mut R,
+) -> Result<Vec<i32>> {
+    match metadata.get(key) {
+        Some(GgufValue::Array(items)) => Ok(items
+            .iter()
+            .filter_map(|v| match *v {
+                GgufValue::I32(i) => Some(i),
+                GgufValue::U32(u) => Some(u.cast_signed()),
+                _ => None,
+            })
+            .collect()),
+        Some(GgufValue::LargeArray {
+            elem_type: 4 | 5,
+            len,
+            file_offset,
+        }) => {
+            r.seek(SeekFrom::Start(*file_offset))?;
+            let n = usize::try_from(*len)
+                .map_err(|_| MoelithError::InvalidFormat("GGUF i32 array overflow".into()))?;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push(read_u32(r)?.cast_signed());
+            }
+            Ok(out)
+        }
+        None | Some(_) => Ok(Vec::new()),
+    }
 }
 
 fn read_u8<R: Read>(r: &mut R) -> Result<u8> {
@@ -384,8 +549,13 @@ fn read_gguf_value<R: Read + Seek>(r: &mut R, value_type: u32) -> Result<GgufVal
             let elem_type = read_u32(r)?;
             let len = read_u64(r)?;
             if len as usize > MAX_INLINE_ARRAY_LEN {
+                let file_offset = r.stream_position()?;
                 skip_gguf_array_elements(r, elem_type, len)?;
-                Ok(GgufValue::LargeArray { elem_type, len })
+                Ok(GgufValue::LargeArray {
+                    elem_type,
+                    len,
+                    file_offset,
+                })
             } else {
                 let mut items = Vec::with_capacity(len as usize);
                 for _ in 0..len {

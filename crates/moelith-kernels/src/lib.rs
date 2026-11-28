@@ -1,7 +1,11 @@
 //! Compute micro-kernel FFI boundary (CUDA C++/PTX, Metal MSL, CPU C11 SIMD)
 //! and deterministic FP32 reference oracles for numerical parity testing (`AGENTS.md` §3).
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use moelith_core::{MoelithError, Result};
+use rayon::prelude::*;
 
 /// Hardware compute backend selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -693,9 +697,186 @@ pub const fn ggml_type_name(ggml_type: u32) -> &'static str {
     }
 }
 
+/// Minimum output rows required before dispatching CPU GEMV across the persistent `rayon` pool.
+pub const GEMV_PARALLEL_ROW_THRESHOLD: usize = 1024;
+
+/// Returns a zero-copy `&[f32]` view when `bytes` is 4-byte aligned on little-endian targets,
+/// falling back safely to an owned `Vec<f32>` copy when unaligned.
+pub fn bytes_as_f32_cow(bytes: &[u8]) -> Result<Cow<'_, [f32]>> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(MoelithError::InvalidArg(
+            "F32 byte slice length is not a multiple of 4".into(),
+        ));
+    }
+    #[cfg(target_endian = "little")]
+    if let Ok(slice) = bytemuck::try_cast_slice::<u8, f32>(bytes) {
+        return Ok(Cow::Borrowed(slice));
+    }
+    let owned: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
+    Ok(Cow::Owned(owned))
+}
+
+fn bytes_as_u16_cow(bytes: &[u8]) -> Result<Cow<'_, [u16]>> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(MoelithError::InvalidArg(
+            "U16 byte slice length is not a multiple of 2".into(),
+        ));
+    }
+    #[cfg(target_endian = "little")]
+    if let Ok(slice) = bytemuck::try_cast_slice::<u8, u16>(bytes) {
+        return Ok(Cow::Borrowed(slice));
+    }
+    let owned: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    Ok(Cow::Owned(owned))
+}
+
+/// Exact serialized byte stride for one row of length `cols` in `ggml_type`.
+pub fn ggml_bytes_per_row(ggml_type: u32, cols: usize) -> Result<usize> {
+    match ggml_type {
+        0 => Ok(cols * 4),
+        1 | 30 => Ok(cols * 2),
+        2 | 20 => {
+            if !cols.is_multiple_of(32) {
+                return Err(MoelithError::InvalidArg(
+                    "cols must be multiple of 32".into(),
+                ));
+            }
+            Ok((cols / 32) * 18)
+        }
+        8 => {
+            if !cols.is_multiple_of(32) {
+                return Err(MoelithError::InvalidArg(
+                    "cols must be multiple of 32".into(),
+                ));
+            }
+            Ok((cols / 32) * 34)
+        }
+        12 => {
+            if !cols.is_multiple_of(256) {
+                return Err(MoelithError::InvalidArg(
+                    "cols must be multiple of 256".into(),
+                ));
+            }
+            Ok((cols / 256) * 144)
+        }
+        13 => {
+            if !cols.is_multiple_of(256) {
+                return Err(MoelithError::InvalidArg(
+                    "cols must be multiple of 256".into(),
+                ));
+            }
+            Ok((cols / 256) * 176)
+        }
+        14 => {
+            if !cols.is_multiple_of(256) {
+                return Err(MoelithError::InvalidArg(
+                    "cols must be multiple of 256".into(),
+                ));
+            }
+            Ok((cols / 256) * 210)
+        }
+        23 => {
+            if !cols.is_multiple_of(256) {
+                return Err(MoelithError::InvalidArg(
+                    "cols must be multiple of 256".into(),
+                ));
+            }
+            Ok((cols / 256) * 136)
+        }
+        other => Err(MoelithError::Unsupported(format!(
+            "unsupported ggml_type {other} in ggml_bytes_per_row"
+        ))),
+    }
+}
+
+fn gemv_thread_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let mut builder =
+            rayon::ThreadPoolBuilder::new().thread_name(|i| format!("moelith-cpu-{i}"));
+        if let Ok(val) = std::env::var("MOELITH_THREADS")
+            && let Ok(n) = val.parse::<usize>()
+            && n > 0
+        {
+            builder = builder.num_threads(n);
+        }
+        builder
+            .build()
+            .expect("failed to initialize Moelith rayon CPU GEMV thread pool")
+    })
+}
+
+/// Returns the active thread count of the persistent CPU GEMV `rayon` pool.
+pub fn cpu_gemv_thread_count() -> usize {
+    gemv_thread_pool().current_num_threads()
+}
+
 /// Unified quantized/dense GEMV dispatcher supporting every ID in [`SUPPORTED_GEMV_TYPES`].
-#[allow(clippy::too_many_lines)]
+///
+/// Automatically parallelizes row chunks across the persistent `rayon` pool (`MOELITH_THREADS`)
+/// when `rows >= GEMV_PARALLEL_ROW_THRESHOLD` (`1024`).
 pub fn gemv_ggml_bytes(
+    ggml_type: u32,
+    weights: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    if rows == 0 || cols == 0 || x.len() != cols || out.len() != rows {
+        return Err(MoelithError::InvalidArg(
+            "gemv_ggml_bytes dimension mismatch".into(),
+        ));
+    }
+    if rows >= GEMV_PARALLEL_ROW_THRESHOLD {
+        let row_bytes = ggml_bytes_per_row(ggml_type, cols)?;
+        let need_bytes = rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| MoelithError::InvalidArg("gemv_ggml_bytes size overflow".into()))?;
+        if weights.len() < need_bytes {
+            return Err(MoelithError::InvalidArg(
+                "gemv_ggml_bytes weights too short".into(),
+            ));
+        }
+        let pool = gemv_thread_pool();
+        let n_threads = pool.current_num_threads().max(1);
+        let chunk_rows = rows.div_ceil(n_threads * 2).max(64);
+        return pool.install(|| {
+            out.par_chunks_mut(chunk_rows)
+                .enumerate()
+                .try_for_each(|(chunk_idx, out_chunk)| {
+                    let row_start = chunk_idx * chunk_rows;
+                    let n_rows = out_chunk.len();
+                    let w_start = row_start * row_bytes;
+                    let w_end = w_start + n_rows * row_bytes;
+                    gemv_ggml_bytes_serial(
+                        ggml_type,
+                        &weights[w_start..w_end],
+                        x,
+                        out_chunk,
+                        n_rows,
+                        cols,
+                    )
+                })
+        });
+    }
+    gemv_ggml_bytes_serial(ggml_type, weights, x, out, rows, cols)
+}
+
+/// Single-threaded quantized/dense GEMV dispatcher (used directly for small projections and
+/// inside each parallel row chunk).
+#[allow(clippy::too_many_lines)]
+pub fn gemv_ggml_bytes_serial(
     ggml_type: u32,
     weights: &[u8],
     x: &[f32],
@@ -708,24 +889,14 @@ pub fn gemv_ggml_bytes(
             if weights.len() < rows * cols * 4 {
                 return Err(MoelithError::InvalidArg("F32 weights too short".into()));
             }
-            let f32_buf: Vec<f32> = weights[..rows * cols * 4]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| f32::from_le_bytes(c))
-                .collect();
+            let f32_buf = bytes_as_f32_cow(&weights[..rows * cols * 4])?;
             cpu_gemv_f32(&f32_buf, x, out, rows, cols)
         }
         1 => {
             if weights.len() < rows * cols * 2 {
                 return Err(MoelithError::InvalidArg("F16 weights too short".into()));
             }
-            let u16_buf: Vec<u16> = weights[..rows * cols * 2]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_le_bytes(c))
-                .collect();
+            let u16_buf = bytes_as_u16_cow(&weights[..rows * cols * 2])?;
             // SAFETY: Buffer lengths verified above.
             let rc = unsafe {
                 moelith_cpu_gemv_f16(u16_buf.as_ptr(), x.as_ptr(), out.as_mut_ptr(), rows, cols)
@@ -836,12 +1007,7 @@ pub fn gemv_ggml_bytes(
             if weights.len() < rows * cols * 2 {
                 return Err(MoelithError::InvalidArg("BF16 weights too short".into()));
             }
-            let u16_buf: Vec<u16> = weights[..rows * cols * 2]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_le_bytes(c))
-                .collect();
+            let u16_buf = bytes_as_u16_cow(&weights[..rows * cols * 2])?;
             // SAFETY: Buffer lengths verified above.
             let rc = unsafe {
                 moelith_cpu_gemv_bf16(u16_buf.as_ptr(), x.as_ptr(), out.as_mut_ptr(), rows, cols)
@@ -1477,5 +1643,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parallel_gemv_chunk_boundaries_match_serial_bit_exactly() {
+        let rows = 1283usize; // > GEMV_PARALLEL_ROW_THRESHOLD, odd non-multiple of chunk size
+        let cols = 256usize;
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i as f32) * 0.031 - 1.1).sin())
+            .collect();
+
+        // F32
+        let f32_w: Vec<u8> = (0..rows * cols)
+            .flat_map(|i| (((i as f32) * 0.007).cos() * 0.5).to_le_bytes())
+            .collect();
+        let mut out_ser = vec![0.0f32; rows];
+        let mut out_par = vec![0.0f32; rows];
+        gemv_ggml_bytes_serial(0, &f32_w, &x, &mut out_ser, rows, cols).unwrap();
+        gemv_ggml_bytes(0, &f32_w, &x, &mut out_par, rows, cols).unwrap();
+        assert_eq!(out_ser, out_par);
+
+        // Q4_K
+        let q4k_w = make_q4_k_blocks(rows, cols);
+        gemv_ggml_bytes_serial(12, &q4k_w, &x, &mut out_ser, rows, cols).unwrap();
+        gemv_ggml_bytes(12, &q4k_w, &x, &mut out_par, rows, cols).unwrap();
+        assert_eq!(out_ser, out_par);
     }
 }
