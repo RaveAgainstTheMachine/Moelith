@@ -40,7 +40,8 @@ __pycache__/
 .venv/
 .pytest_cache/
 
-# OS / Editor
+# OS / Editor / Local Agent Graph Cache
 .DS_Store
 .vscode/
 .idea/
+graphify-out/

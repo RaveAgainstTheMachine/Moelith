@@ -68,3 +68,10 @@ Before committing, opening a PR, or cutting a release, run:
   - `moelith-spec` ← orchestrates `router`, `vtm`, `kv`, `kernels`
   - `moelith-server` ← CLI, daemon (`moelithd`), OpenAI HTTP/SSE, C11 FFI export (`libmoelith`)
 - Any change to exported C types in `include/moelith/c_api.h` must match `#[repr(C)]` structs in Rust verbatim and include an ABI layout assertion test (`size_of` / `align_of`).
+
+---
+
+## 7. Graphify Knowledge Graph Navigation (Local Cache)
+
+- When `graphify-out/` and the `graphify` MCP server are present in the local environment, query `graphify` (`query_graph`, `get_node`, `get_neighbors`, `shortest_path`, `god_nodes`) or `graphify-out/GRAPH_REPORT.md` **before** running exploratory `grep` or reading files `> 200` lines, then read only the targeted symbol line ranges.
+- `graphify-out/` is gitignored and kept current automatically via local git `post-commit` / `post-merge` / `post-checkout` hooks (or manually via `graphify update .` after large uncommitted refactors).
