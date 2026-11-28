@@ -87,6 +87,27 @@ unsafe extern "C" {
         rows: usize,
         cols: usize,
     ) -> i32;
+    fn moelith_cpu_dequant_q5_k_gemv(
+        blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
+    fn moelith_cpu_dequant_iq4_nl_gemv(
+        blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
+    fn moelith_cpu_dequant_iq4_xs_gemv(
+        blocks: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        rows: usize,
+        cols: usize,
+    ) -> i32;
 }
 
 #[cfg(moelith_has_cuda)]
@@ -582,6 +603,7 @@ pub fn softmax_inplace_f32(logits: &mut [f32]) {
 
 /// Unified quantized/dense GEMV dispatcher supporting `F32` (0), `F16` (1), `Q4_0` (2),
 /// `Q8_0` (8), `Q4_K` (12), `Q6_K` (14), and `BF16` (30).
+#[allow(clippy::too_many_lines)]
 pub fn gemv_ggml_bytes(
     ggml_type: u32,
     weights: &[u8],
@@ -643,6 +665,25 @@ pub fn gemv_ggml_bytes(
         }
         8 => cpu_dequant_q8_0_gemv(weights, x, out, rows, cols),
         12 => cpu_dequant_q4_k_gemv(weights, x, out, rows, cols),
+        13 => {
+            if !cols.is_multiple_of(256) || weights.len() < rows * (cols / 256) * 176 {
+                return Err(MoelithError::InvalidArg("Q5_K buffer mismatch".into()));
+            }
+            // SAFETY: Bounds verified above.
+            let rc = unsafe {
+                moelith_cpu_dequant_q5_k_gemv(
+                    weights.as_ptr(),
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    rows,
+                    cols,
+                )
+            };
+            if rc != 0 {
+                return Err(MoelithError::InvalidArg(format!("cpu_q5_k rc={rc}")));
+            }
+            Ok(())
+        }
         14 => {
             if !cols.is_multiple_of(256) || weights.len() < rows * (cols / 256) * 210 {
                 return Err(MoelithError::InvalidArg("Q6_K buffer mismatch".into()));
@@ -659,6 +700,44 @@ pub fn gemv_ggml_bytes(
             };
             if rc != 0 {
                 return Err(MoelithError::InvalidArg(format!("cpu_q6_k rc={rc}")));
+            }
+            Ok(())
+        }
+        20 => {
+            if !cols.is_multiple_of(32) || weights.len() < rows * (cols / 32) * 18 {
+                return Err(MoelithError::InvalidArg("IQ4_NL buffer mismatch".into()));
+            }
+            // SAFETY: Bounds verified above.
+            let rc = unsafe {
+                moelith_cpu_dequant_iq4_nl_gemv(
+                    weights.as_ptr(),
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    rows,
+                    cols,
+                )
+            };
+            if rc != 0 {
+                return Err(MoelithError::InvalidArg(format!("cpu_iq4_nl rc={rc}")));
+            }
+            Ok(())
+        }
+        23 => {
+            if !cols.is_multiple_of(256) || weights.len() < rows * (cols / 256) * 136 {
+                return Err(MoelithError::InvalidArg("IQ4_XS buffer mismatch".into()));
+            }
+            // SAFETY: Bounds verified above.
+            let rc = unsafe {
+                moelith_cpu_dequant_iq4_xs_gemv(
+                    weights.as_ptr(),
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    rows,
+                    cols,
+                )
+            };
+            if rc != 0 {
+                return Err(MoelithError::InvalidArg(format!("cpu_iq4_xs rc={rc}")));
             }
             Ok(())
         }
@@ -688,6 +767,7 @@ pub fn gemv_ggml_bytes(
 }
 
 /// Dequantizes a single embedding row `row_idx` (length `cols`) from `weights` into `out`.
+#[allow(clippy::too_many_lines, clippy::similar_names)]
 pub fn dequant_ggml_row(
     ggml_type: u32,
     weights: &[u8],
@@ -773,6 +853,48 @@ pub fn dequant_ggml_row(
                     for l in 0..32 {
                         out[b * 256 + group * 64 + l] = d1 * f32::from(q[l] & 0x0F) - min1;
                         out[b * 256 + group * 64 + 32 + l] = d2 * f32::from(q[l] >> 4) - min2;
+                    }
+                }
+            }
+            Ok(())
+        }
+        14 => {
+            if !cols.is_multiple_of(256) {
+                return Err(MoelithError::InvalidArg(
+                    "Q6_K cols must be multiple of 256".into(),
+                ));
+            }
+            let bpr = cols / 256;
+            let start = row_idx * bpr * 210;
+            let end = start + bpr * 210;
+            if end > weights.len() {
+                return Err(MoelithError::InvalidArg("Q6_K row out of bounds".into()));
+            }
+            for b in 0..bpr {
+                let blk = &weights[start + b * 210..start + (b + 1) * 210];
+                let ql = &blk[0..128];
+                let qh = &blk[128..192];
+                let sc = &blk[192..208];
+                let d = fp16_bits_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+                for n in (0..256).step_by(128) {
+                    let ql_n = &ql[n / 2..];
+                    let qh_n = &qh[n / 4..];
+                    let sc_n = &sc[n / 16..];
+                    let base = b * 256 + n;
+                    for l in 0..32 {
+                        let is = l / 16;
+                        let q1 = i32::from((ql_n[l] & 0x0F) | ((qh_n[l] & 3) << 4)) - 32;
+                        let q2 =
+                            i32::from((ql_n[l + 32] & 0x0F) | (((qh_n[l] >> 2) & 3) << 4)) - 32;
+                        let q3 = i32::from((ql_n[l] >> 4) | (((qh_n[l] >> 4) & 3) << 4)) - 32;
+                        let q4 = i32::from((ql_n[l + 32] >> 4) | (((qh_n[l] >> 6) & 3) << 4)) - 32;
+                        out[base + l] = d * f32::from(sc_n[is].cast_signed()) * (q1 as f32);
+                        out[base + l + 32] =
+                            d * f32::from(sc_n[is + 2].cast_signed()) * (q2 as f32);
+                        out[base + l + 64] =
+                            d * f32::from(sc_n[is + 4].cast_signed()) * (q3 as f32);
+                        out[base + l + 96] =
+                            d * f32::from(sc_n[is + 6].cast_signed()) * (q4 as f32);
                     }
                 }
             }

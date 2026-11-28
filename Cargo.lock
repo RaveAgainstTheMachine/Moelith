@@ -119,11 +119,11 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "moelith-core"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "moelith-format"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "moelith-core",
  "serde",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "moelith-kernels"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "cc",
  "moelith-core",
@@ -141,25 +141,25 @@ dependencies = [
 
 [[package]]
 name = "moelith-kv"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "moelith-mesh"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "moelith-core",
 ]
 
 [[package]]
 name = "moelith-router"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "moelith-core",
 ]
 
 [[package]]
 name = "moelith-server"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "moelith-core",
  "moelith-format",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "moelith-spec"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "moelith-core",
  "moelith-format",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "moelith-vtm"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "io-uring",
  "libc",

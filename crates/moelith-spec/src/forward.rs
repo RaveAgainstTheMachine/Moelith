@@ -168,9 +168,12 @@ impl MoeForwardEngine {
             self.run_layer(layer_id, pos, cache_bias_eps)?;
         }
 
-        // 3. Final RMSNorm + LM Head projection.
+        // 3. Final RMSNorm + LM Head projection (falls back to tied `token_embd.weight` if `output.weight` absent).
         let out_norm_spec = self.find_tensor(global_tid, "output_norm.weight")?.clone();
-        let lm_head_spec = self.find_tensor(global_tid, "output.weight")?.clone();
+        let lm_head_spec = self
+            .find_tensor(global_tid, "output.weight")
+            .or_else(|_| self.find_tensor(global_tid, "token_embd.weight"))?
+            .clone();
         {
             let tile_bytes = self.vtm.load_to_ram(global_tid)?;
             let norm_w = bytes_to_f32_vec(sub_slice(tile_bytes, &out_norm_spec)?)?;
@@ -231,9 +234,27 @@ impl MoeForwardEngine {
         let ffn_norm_spec = self
             .find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_norm.weight"))?
             .clone();
-        let router_spec = self
-            .find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_gate_inp.weight"))?
-            .clone();
+        let is_moe = self.manifest.expert_count > 0;
+        let router_spec = if is_moe {
+            Some(
+                self.find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_gate_inp.weight"))?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        let dense_ffn_specs = if is_moe {
+            None
+        } else {
+            Some((
+                self.find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_gate.weight"))?
+                    .clone(),
+                self.find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_up.weight"))?
+                    .clone(),
+                self.find_tensor(dense_tid, &format!("blk.{layer_id}.ffn_down.weight"))?
+                    .clone(),
+            ))
+        };
 
         // Load & pin dense layer tile during attention + router evaluation.
         let _ = self.vtm.load_to_ram(dense_tid)?;
@@ -324,7 +345,7 @@ impl MoeForwardEngine {
                 *dst += src;
             }
 
-            // Pre-FFN RMSNorm + Router Gate logits.
+            // Pre-FFN RMSNorm + Dense FFN or MoE Router Gate logits.
             let ffn_norm_w = bytes_to_f32_vec(sub_slice(tile_bytes, &ffn_norm_spec)?)?;
             cpu_rms_norm_f32(
                 &self.scratch.hidden,
@@ -333,10 +354,50 @@ impl MoeForwardEngine {
                 &mut self.scratch.normed,
             )?;
 
+            if let Some((gate_spec, up_spec, down_spec)) = &dense_ffn_specs {
+                let effn = self.manifest.expert_ffn_dim as usize;
+                gemv_ggml_bytes(
+                    gate_spec.ggml_type,
+                    sub_slice(tile_bytes, gate_spec)?,
+                    &self.scratch.normed,
+                    &mut self.scratch.gate_buf,
+                    effn,
+                    h,
+                )?;
+                gemv_ggml_bytes(
+                    up_spec.ggml_type,
+                    sub_slice(tile_bytes, up_spec)?,
+                    &self.scratch.normed,
+                    &mut self.scratch.up_buf,
+                    effn,
+                    h,
+                )?;
+                cpu_silu_mul_f32(
+                    &self.scratch.gate_buf,
+                    &self.scratch.up_buf,
+                    &mut self.scratch.swiglu_buf,
+                )?;
+                gemv_ggml_bytes(
+                    down_spec.ggml_type,
+                    sub_slice(tile_bytes, down_spec)?,
+                    &self.scratch.swiglu_buf,
+                    &mut self.scratch.down_buf,
+                    h,
+                    effn,
+                )?;
+                for (dst, &src) in self.scratch.hidden.iter_mut().zip(&self.scratch.down_buf) {
+                    *dst += src;
+                }
+                return Ok(Vec::new());
+            }
+
+            let router_spec = router_spec
+                .as_ref()
+                .ok_or_else(|| MoelithError::InvalidFormat("missing router gate".into()))?;
             let n_exp = self.manifest.expert_count as usize;
             gemv_ggml_bytes(
                 router_spec.ggml_type,
-                sub_slice(tile_bytes, &router_spec)?,
+                sub_slice(tile_bytes, router_spec)?,
                 &self.scratch.normed,
                 &mut self.scratch.router_logits[..n_exp],
                 n_exp,
@@ -375,6 +436,9 @@ impl MoeForwardEngine {
         // Always unpin dense tile before loading routed expert tiles (keeps capped RAM/VRAM free!).
         let _ = self.vtm.unpin(dense_tid);
         let chosen = layer_res?;
+        if chosen.is_empty() {
+            return Ok(());
+        }
 
         self.run_routed_experts(layer_id, &chosen)
     }

@@ -751,3 +751,260 @@ fn dequant_ggml_row_f32_f16_q8_0_q4_k_bf16_match_fp64_reference() {
         assert!(err == 0.0, "BF16 dequant row {r} err={err}");
     }
 }
+
+const KVALUES_IQ4NL_REF: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+fn make_q5_k_blocks(rows: usize, cols: usize) -> Vec<u8> {
+    let bpr = cols / 256;
+    let mut blocks = vec![0u8; rows * bpr * 176];
+    let scales_d: [u16; 4] = [0x3400, 0xB000, 0x3000, 0xAC00]; // 0.25, -0.125, 0.125, -0.0625
+    let scales_dmin: [u16; 4] = [0x3000, 0xAC00, 0x2C00, 0xB000]; // 0.125, -0.0625, 0.0625, -0.125
+    for r in 0..rows {
+        for b in 0..bpr {
+            let off = (r * bpr + b) * 176;
+            let d_bits = scales_d[(r + b) % scales_d.len()];
+            let dmin_bits = scales_dmin[(r + b) % scales_dmin.len()];
+            blocks[off..off + 2].copy_from_slice(&d_bits.to_le_bytes());
+            blocks[off + 2..off + 4].copy_from_slice(&dmin_bits.to_le_bytes());
+            for s in 0..12 {
+                blocks[off + 4 + s] = ((r * 29 + b * 17 + s * 23 + 7) & 0xFF) as u8;
+            }
+            for i in 0..32 {
+                blocks[off + 16 + i] = ((r * 19 + b * 11 + i * 37) & 0xFF) as u8;
+            }
+            for i in 0..128 {
+                blocks[off + 48 + i] = ((r * 13 + b * 7 + i * 17) & 0xFF) as u8;
+            }
+        }
+    }
+    blocks
+}
+
+fn make_iq4_nl_blocks(rows: usize, cols: usize) -> Vec<u8> {
+    let bpr = cols / 32;
+    let mut blocks = vec![0u8; rows * bpr * 18];
+    let scales_d: [u16; 4] = [0x2C00, 0xAC00, 0x2800, 0xA800]; // 0.0625, -0.0625, 0.03125, -0.03125
+    for r in 0..rows {
+        for b in 0..bpr {
+            let off = (r * bpr + b) * 18;
+            let d_bits = scales_d[(r + b) % scales_d.len()];
+            blocks[off..off + 2].copy_from_slice(&d_bits.to_le_bytes());
+            for j in 0..16 {
+                let lo = ((r * 5 + b * 3 + j) & 0x0F) as u8;
+                let hi = ((r * 7 + b * 11 + j * 3 + 1) & 0x0F) as u8;
+                blocks[off + 2 + j] = lo | (hi << 4);
+            }
+        }
+    }
+    blocks
+}
+
+fn make_iq4_xs_blocks(rows: usize, cols: usize) -> Vec<u8> {
+    let bpr = cols / 256;
+    let mut blocks = vec![0u8; rows * bpr * 136];
+    let scales_d: [u16; 4] = [0x2400, 0xA400, 0x2000, 0xA000]; // 2^-6, -2^-6, 2^-7, -2^-7
+    for r in 0..rows {
+        for b in 0..bpr {
+            let off = (r * bpr + b) * 136;
+            let d_bits = scales_d[(r + b) % scales_d.len()];
+            blocks[off..off + 2].copy_from_slice(&d_bits.to_le_bytes());
+            let scales_h = ((r * 0x1357 + b * 0x2468 + 0x5A3C) as u16).to_le_bytes();
+            blocks[off + 2..off + 4].copy_from_slice(&scales_h);
+            for i in 0..4 {
+                blocks[off + 4 + i] = ((r * 31 + b * 17 + i * 43 + 5) & 0xFF) as u8;
+            }
+            for i in 0..128 {
+                let lo = ((r * 3 + b * 5 + i) & 0x0F) as u8;
+                let hi = ((r * 7 + b * 11 + i * 5 + 2) & 0x0F) as u8;
+                blocks[off + 8 + i] = lo | (hi << 4);
+            }
+        }
+    }
+    blocks
+}
+
+fn fp64_q5_k_gemv_reference(blocks: &[u8], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let bpr = cols / 256;
+    let mut out = vec![0.0f32; rows];
+    for (r, out_val) in out.iter_mut().enumerate() {
+        let mut acc = 0.0f64;
+        for b in 0..bpr {
+            let blk = &blocks[(r * bpr + b) * 176..(r * bpr + b + 1) * 176];
+            let d = fp16_bits_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+            let dmin = fp16_bits_to_f64(u16::from_le_bytes([blk[2], blk[3]]));
+            let scales = &blk[4..16];
+            let qh = &blk[16..48];
+            let qs = &blk[48..176];
+            let xb = &x[b * 256..(b + 1) * 256];
+
+            for group in 0..4usize {
+                let is = group * 2;
+                let (sc1, m1) = get_scale_min_k4(is, scales);
+                let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+                let d1 = d * f64::from(sc1);
+                let min1 = dmin * f64::from(m1);
+                let d2 = d * f64::from(sc2);
+                let min2 = dmin * f64::from(m2);
+                let u1 = 1u8 << (group * 2);
+                let u2 = 2u8 << (group * 2);
+                let ql = &qs[group * 32..(group + 1) * 32];
+                for l in 0..32 {
+                    let v0 = i32::from(ql[l] & 0x0F) + if (qh[l] & u1) != 0 { 16 } else { 0 };
+                    let v1 = i32::from(ql[l] >> 4) + if (qh[l] & u2) != 0 { 16 } else { 0 };
+                    acc += (d1 * f64::from(v0) - min1) * f64::from(xb[group * 64 + l]);
+                    acc += (d2 * f64::from(v1) - min2) * f64::from(xb[group * 64 + 32 + l]);
+                }
+            }
+        }
+        *out_val = acc as f32;
+    }
+    out
+}
+
+fn fp64_iq4_nl_gemv_reference(blocks: &[u8], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let bpr = cols / 32;
+    let mut out = vec![0.0f32; rows];
+    for (r, out_val) in out.iter_mut().enumerate() {
+        let mut acc = 0.0f64;
+        for b in 0..bpr {
+            let blk = &blocks[(r * bpr + b) * 18..(r * bpr + b + 1) * 18];
+            let d = fp16_bits_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+            let qs = &blk[2..18];
+            let xb = &x[b * 32..(b + 1) * 32];
+            let mut block_dot = 0.0f64;
+            for j in 0..16 {
+                let v0 = KVALUES_IQ4NL_REF[usize::from(qs[j] & 0x0F)];
+                let v1 = KVALUES_IQ4NL_REF[usize::from(qs[j] >> 4)];
+                block_dot +=
+                    f64::from(v0) * f64::from(xb[j]) + f64::from(v1) * f64::from(xb[j + 16]);
+            }
+            acc += d * block_dot;
+        }
+        *out_val = acc as f32;
+    }
+    out
+}
+
+fn fp64_iq4_xs_gemv_reference(blocks: &[u8], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let bpr = cols / 256;
+    let mut out = vec![0.0f32; rows];
+    for (r, out_val) in out.iter_mut().enumerate() {
+        let mut acc = 0.0f64;
+        for b in 0..bpr {
+            let blk = &blocks[(r * bpr + b) * 136..(r * bpr + b + 1) * 136];
+            let d = fp16_bits_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+            let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+            let scales_l = &blk[4..8];
+            let qs = &blk[8..136];
+            let xb = &x[b * 256..(b + 1) * 256];
+            for ib in 0..8usize {
+                let ls_lo = (scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F;
+                let ls_hi = ((scales_h >> (2 * ib)) & 3) << 4;
+                let ls = i32::from(ls_lo) | i32::from(ls_hi);
+                let dl = d * f64::from(ls - 32);
+                let q = &qs[ib * 16..(ib + 1) * 16];
+                let xib = &xb[ib * 32..(ib + 1) * 32];
+                let mut sub_dot = 0.0f64;
+                for j in 0..16 {
+                    let v0 = KVALUES_IQ4NL_REF[usize::from(q[j] & 0x0F)];
+                    let v1 = KVALUES_IQ4NL_REF[usize::from(q[j] >> 4)];
+                    sub_dot +=
+                        f64::from(v0) * f64::from(xib[j]) + f64::from(v1) * f64::from(xib[j + 16]);
+                }
+                acc += dl * sub_dot;
+            }
+        }
+        *out_val = acc as f32;
+    }
+    out
+}
+
+fn fp64_q6_k_dequant_row_reference(blocks: &[u8], row_idx: usize, cols: usize) -> Vec<f32> {
+    let bpr = cols / 256;
+    let mut out = vec![0.0f32; cols];
+    let row_start = row_idx * bpr * 210;
+    for b in 0..bpr {
+        let blk = &blocks[row_start + b * 210..row_start + (b + 1) * 210];
+        let ql = &blk[0..128];
+        let qh = &blk[128..192];
+        let sc = &blk[192..208];
+        let d = fp16_bits_to_f64(u16::from_le_bytes([blk[208], blk[209]]));
+        for n in (0..256).step_by(128) {
+            let q_low = &ql[n / 2..];
+            let q_high = &qh[n / 4..];
+            let sc_n = &sc[n / 16..];
+            let base = b * 256 + n;
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = i32::from((q_low[l] & 0x0F) | ((q_high[l] & 3) << 4)) - 32;
+                let q2 = i32::from((q_low[l + 32] & 0x0F) | (((q_high[l] >> 2) & 3) << 4)) - 32;
+                let q3 = i32::from((q_low[l] >> 4) | (((q_high[l] >> 4) & 3) << 4)) - 32;
+                let q4 = i32::from((q_low[l + 32] >> 4) | (((q_high[l] >> 6) & 3) << 4)) - 32;
+                let s1 = i8::from_ne_bytes([sc_n[is]]);
+                let s2 = i8::from_ne_bytes([sc_n[is + 2]]);
+                let s3 = i8::from_ne_bytes([sc_n[is + 4]]);
+                let s4 = i8::from_ne_bytes([sc_n[is + 6]]);
+                out[base + l] = (d * f64::from(s1) * f64::from(q1)) as f32;
+                out[base + l + 32] = (d * f64::from(s2) * f64::from(q2)) as f32;
+                out[base + l + 64] = (d * f64::from(s3) * f64::from(q3)) as f32;
+                out[base + l + 96] = (d * f64::from(s4) * f64::from(q4)) as f32;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn gemv_ggml_bytes_q5_k_iq4_nl_iq4_xs_match_fp64_reference() {
+    let rows = 8;
+    let cols = 512;
+    let x: Vec<f32> = (0..cols)
+        .map(|i| ((i as f32) * 0.043 - 0.8).sin() * 0.75)
+        .collect();
+
+    // Q5_K (ggml_type = 13)
+    {
+        let blocks = make_q5_k_blocks(rows, cols);
+        let expected = fp64_q5_k_gemv_reference(&blocks, &x, rows, cols);
+        let mut actual = vec![0.0f32; rows];
+        gemv_ggml_bytes(13, &blocks, &x, &mut actual, rows, cols).unwrap();
+        let err = max_abs_err(&expected, &actual).unwrap();
+        assert!(err < 1e-4, "Q5_K gemv max_abs_err={err} >= 1e-4");
+    }
+
+    // IQ4_NL (ggml_type = 20)
+    {
+        let blocks = make_iq4_nl_blocks(rows, cols);
+        let expected = fp64_iq4_nl_gemv_reference(&blocks, &x, rows, cols);
+        let mut actual = vec![0.0f32; rows];
+        gemv_ggml_bytes(20, &blocks, &x, &mut actual, rows, cols).unwrap();
+        let err = max_abs_err(&expected, &actual).unwrap();
+        assert!(err < 1e-4, "IQ4_NL gemv max_abs_err={err} >= 1e-4");
+    }
+
+    // IQ4_XS (ggml_type = 23)
+    {
+        let blocks = make_iq4_xs_blocks(rows, cols);
+        let expected = fp64_iq4_xs_gemv_reference(&blocks, &x, rows, cols);
+        let mut actual = vec![0.0f32; rows];
+        gemv_ggml_bytes(23, &blocks, &x, &mut actual, rows, cols).unwrap();
+        let err = max_abs_err(&expected, &actual).unwrap();
+        assert!(err < 1e-4, "IQ4_XS gemv max_abs_err={err} >= 1e-4");
+    }
+}
+
+#[test]
+fn dequant_ggml_row_q6_k_matches_fp64_reference() {
+    let rows = 4;
+    let cols = 512;
+    let q6k_blocks = make_q6_k_blocks(rows, cols);
+    let mut out = vec![0.0f32; cols];
+    for r in 0..rows {
+        dequant_ggml_row(14, &q6k_blocks, r, cols, &mut out).unwrap();
+        let expected = fp64_q6_k_dequant_row_reference(&q6k_blocks, r, cols);
+        let err = max_abs_err(&expected, &out).unwrap();
+        assert!(err < 1e-5, "Q6_K dequant row {r} err={err} >= 1e-5");
+    }
+}

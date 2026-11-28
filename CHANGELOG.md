@@ -3,6 +3,15 @@
 All notable changes to **Moelith** are documented in this file.
 This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), enforced automatically across `Cargo.toml`, `include/moelith/c_api.h`, `AGENTS.md`, and `CHANGELOG.md` by `./scripts/preflight.sh`.
 
+## [0.1.0] - 2026-11-28
+
+### Phase 1: Correctness-First Core Engine
+- **Day-0 `llama.cpp` Baseline:** Recorded reproducible RTX 4090 + Ryzen 7 7800X3D + Gen4 NVMe baselines (`docs/benchmarks/day0-llamacpp-rtx4090.md`, `day0-llamacpp-baseline.csv`) on Rung 1 (`Qwen3-Coder-30B-A3B`) and Rung 2 (`RVN-Qwen3.8-Flash-Next` 177B).
+- **RFC-0001 `.mlt` Streaming Packer (`moelith-pack`):** Implemented zero-copy GGUF v2/v3 parser, 3D packed expert slicing, O(1)-RAM two-pass 4096B-aligned `.mlt` writer with per-tile SHA-256 checksums (`402 MiB/s` verified on `Qwen3-4B-Q4_K_M`, `236 MiB/s` on `Qwen3-Coder-30B-A3B`), and `moelith verify-mlt --checksums`.
+- **3-Tier Virtual Tensor Memory (`moelith-vtm`):** Implemented Linux `io_uring` + `O_DIRECT` Tier-2 NVMe batched reader (with portable fallback), Tier-1 4096B-aligned RAM slab pool with W-TinyLFU + strict `pin_count == 0` guard, and dynamically loaded Tier-0 CUDA VRAM slab allocator (`cudaMalloc` arena + async H2D/D2H DMA).
+- **Native Compute Micro-Kernels (`moelith-kernels`):** Added C11 CPU (`RMSNorm`, `SwiGLU`, `NeoX RoPE`, `GQA`, `F32`/`F16`/`BF16`/`Q4_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`/`IQ4_XS` GEMV) and native SM89 CUDA kernels (`RMSNorm`, `SwiGLU`, `Q4_K` GEMV) behind narrow `extern "C"` boundaries with FP64 numerical parity tests.
+- **Single-Token MoE Forward Engine & `moelithd` Daemon:** Implemented `MoeForwardEngine` (`moelith-spec`) + `LayerKvCache` (`moelith-kv`) + `moelithd` OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/admin/load`, `/v1/admin/unload`, `/v1/chat/completions`, `/metrics`) + `libmoelith` C11 FFI export. Verified **4/4 exact greedy token parity** vs `llama.cpp` on 36-layer `Qwen3-4B-Q4_K_M` and **1,000-token capped-VRAM soak test** (`6,557` `io_uring` reads, `6,553` RAM evictions, `3,636` RTX 4090 VRAM evictions, `max_abs_err == 0.0` replay determinism).
+
 ## [0.0.1] - 2026-11-27
 
 ### Foundation (Phase 0)
