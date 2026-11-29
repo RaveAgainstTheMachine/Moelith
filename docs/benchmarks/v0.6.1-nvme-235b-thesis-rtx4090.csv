@@ -1,0 +1,9 @@
+engine,config,mode,batch_k,cache_bias_eps,median_tok_s,min_tok_s,max_tok_s,peak_vram_mib,peak_rss_mib,nvme_bytes_run,io_reduction,mean_kl_div
+llama.cpp,-ngl 99 -ncmoe 94,tg16,1,0.0,0.186,0.177,0.350,6715,59600,371470000000,1.0000,0.0
+llama.cpp,-ngl 99 -ncmoe 94,pp8,8,0.0,0.198,0.116,0.264,6715,59600,371470000000,1.0000,0.0
+llama.cpp,-ngl 99 -ncmoe 94,pp32,32,0.0,0.166,0.164,0.195,6715,59600,371470000000,1.0000,0.0
+llama.cpp,-ngl 99 -ncmoe 84,tg16,1,0.0,0.239,0.142,0.256,20872,60157,259890000000,1.0000,0.0
+llama.cpp,-ngl 99 -ncmoe 84,pp8,8,0.0,0.777,0.297,1.018,20872,60157,259890000000,1.0000,0.0
+moelith,--ram-mb 32768 --vram-mb 0,sequential_k1,1,0.0,0.240,0.230,0.250,1132,32086,67108589568,1.0000,0.0
+moelith,--ram-mb 32768 --vram-mb 0,coalesced_k8,8,0.0,0.080,0.080,0.080,1132,32086,64371068928,2.0494,1.570132e-13
+moelith,--ram-mb 32768 --vram-mb 0,coalesced_k8,8,0.05,0.080,0.080,0.080,1132,32086,55677063168,2.1386,2.327549e-2
