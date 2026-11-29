@@ -5,7 +5,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-> **Status (`v0.6.1` 11-Type Audited CUDA Quant Parity & Prefill Skip Complete):** Moelith is a **working GPU-resident CUDA & hybrid CPU/GPU conversational inference engine** with full 11-type CPU/CUDA quant parity (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ3_S`, `IQ4_XS`, verified against `libggml-base.so` + 7 real 36-layer Tier-1 KL gates at `149/149` clear-margin top-1 agreement; `146.3 tok/s` short-prompt prefill, `100–115 tok/s` decode on RTX 4090 `Qwen3-4B-Q4_K_M`). Chunked batched GPU prefill (`v0.6.2`) and `BS2+2` / `TieredKvCache` / AEAD mesh wiring (`v0.7.0`) are staged next.
+> **Status (`v0.6.1` — Completed Reference Implementation & Empirical Post-Mortem):** Moelith is a verified, zero-mock **Rust + CUDA + `io_uring`** MoE inference engine (11 GGML quant types verified against pinned `libggml-base.so`, `100%` top-1 parity on real `Qwen3-30B-A3B` and `Qwen3-235B-A22B` checkpoints). Head-to-head RTX 4090 benchmarks against pinned `llama.cpp` (`b12359`) **falsified the NVMe-streaming & `K=8` coalescing product thesis** due to fine-grained `8/128` MoE combinatorics and PCIe/NVMe bandwidth physics. Read the full empirical analysis in **[docs/POSTMORTEM.md](docs/POSTMORTEM.md)**, [30B report](docs/benchmarks/v0.6.1-moe-vs-llamacpp-rtx4090.md), and [235B NVMe report](docs/benchmarks/v0.6.1-nvme-235b-thesis-rtx4090.md).
 
 ---
 
