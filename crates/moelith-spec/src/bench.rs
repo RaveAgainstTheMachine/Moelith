@@ -118,6 +118,7 @@ pub fn run_phase2_pareto_bench(
     }
     let seq_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let seq_stats = seq_engine.vtm_stats();
+    drop(seq_engine);
     results.push(BenchPoint {
         mode: "sequential_k1".to_owned(),
         batch_k: 1,
@@ -155,6 +156,7 @@ pub fn run_phase2_pareto_bench(
         }
         let batch_ms = tb.elapsed().as_secs_f64() * 1000.0;
         let b_stats = batch_engine.vtm_stats();
+        drop(batch_engine);
 
         let mut kl_sum = 0.0f64;
         let mut max_err = 0.0f32;
