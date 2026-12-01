@@ -3,6 +3,14 @@
 All notable changes to **Moelith** are documented in this file.
 This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), enforced automatically across `Cargo.toml`, `include/moelith/c_api.h`, `AGENTS.md`, and `CHANGELOG.md` by `./scripts/preflight.sh`.
 
+## [0.6.2] - 2026-12-01
+
+### Final Reference Release & Empirical NVMe/MoE Post-Mortem
+- **Batched `io_uring` Prefetch & Real-Token NVMe Benchmark Harness:** Wired `prefetch_batch_to_ram` (`io_uring` + `O_DIRECT`) into `moelith-vtm` and fixed Pareto sweep memory cleanup (dropping `seq_engine`/`batch_engine` between runs to prevent 2× RAM OOM).
+- **Decisive `Qwen3-30B-A3B` & `Qwen3-235B-A22B` RTX 4090 Benchmarks:** Verified 100% clear-margin top-1 parity against pinned `llama.cpp` (`b12359`) on both `Qwen3-30B-A3B-Q4_K_M` (`17.28 GiB`, `2.57e-3` KL) and `Qwen3-235B-A22B-Q4_K_M` (`132.39 GiB`, `14/14` top-1, `12/12` clear-margin), and published raw CSVs + analysis in `docs/benchmarks/v0.6.1-moe-vs-llamacpp-rtx4090.md` and `docs/benchmarks/v0.6.1-nvme-235b-thesis-rtx4090.md`.
+- **Empirical Post-Mortem (`docs/POSTMORTEM.md`):** Documented why `O_DIRECT` + batched `io_uring` beats Linux `mmap` at `K=1` (`0.240` vs `0.186 tok/s`, `1.29×` using half the RAM and `0` VRAM) while `8/128` fine-grained MoE combinatorics and Gen4 NVMe physics falsify `K=8` coalesced NVMe weight streaming (`NO-GO`).
+- **Release Polish:** Fixed `Cargo.toml` repository URL, updated `README.md` with TL;DR benchmark summary table, and tagged final reference release `v0.6.2`.
+
 ## [0.6.1] - 2026-11-28
 
 ### Quant Coverage for Audited Checkpoints (`IQ3_S` + 11-Type CUDA Parity), Placement Telemetry & Prefill LM-Head Skip

@@ -4,8 +4,22 @@
 > Virtual Tensor Memory (`VRAM ↔ RAM ↔ io_uring NVMe ↔ Mesh`) · Lookahead Routing · Expert-Coalesced Speculative Verification · Bit-Sliced Progressive Quantization.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/release-v0.6.2%20(Reference%20%2B%20Post--Mortem)-informational.svg)](https://github.com/RaveAgainstTheMachine/Moelith/releases/tag/v0.6.2)
 
-> **Status (`v0.6.1` — Completed Reference Implementation & Empirical Post-Mortem):** Moelith is a verified, zero-mock **Rust + CUDA + `io_uring`** MoE inference engine (11 GGML quant types verified against pinned `libggml-base.so`, `100%` top-1 parity on real `Qwen3-30B-A3B` and `Qwen3-235B-A22B` checkpoints). Head-to-head RTX 4090 benchmarks against pinned `llama.cpp` (`b12359`) **falsified the NVMe-streaming & `K=8` coalescing product thesis** due to fine-grained `8/128` MoE combinatorics and PCIe/NVMe bandwidth physics. Read the full empirical analysis in **[docs/POSTMORTEM.md](docs/POSTMORTEM.md)**, [30B report](docs/benchmarks/v0.6.1-moe-vs-llamacpp-rtx4090.md), and [235B NVMe report](docs/benchmarks/v0.6.1-nvme-235b-thesis-rtx4090.md).
+> **Status (`v0.6.2` — Completed Reference Implementation & Empirical Post-Mortem):** Moelith is a verified, zero-mock **Rust + CUDA + `io_uring`** MoE inference engine (11 GGML quant types verified against pinned `libggml-base.so`, `100%` top-1 parity on real `Qwen3-30B-A3B` and `Qwen3-235B-A22B` checkpoints). Head-to-head RTX 4090 benchmarks against pinned `llama.cpp` (`b12359`) **falsified the NVMe-streaming & `K=8` coalescing product thesis** due to fine-grained `8/128` MoE combinatorics and PCIe/NVMe bandwidth physics. Read the full empirical analysis in **[docs/POSTMORTEM.md](docs/POSTMORTEM.md)**, [30B report](docs/benchmarks/v0.6.1-moe-vs-llamacpp-rtx4090.md), and [235B NVMe report](docs/benchmarks/v0.6.1-nvme-235b-thesis-rtx4090.md).
+
+---
+
+## Key Empirical Findings (RTX 4090 + 62 GiB DDR5 + Samsung 990 PRO)
+
+| Regime & Model | Engine / Mode | Median `tok/s` | Peak VRAM | Peak RSS | Key Takeaway |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **`Qwen3-235B-A22B-Q4_K_M`** (`132.39 GiB`, `>RAM` NVMe spill) | `llama.cpp` (`-ncmoe 94`, `mmap`) | `0.186` | `6.7 GiB` | `59.6 GiB` | Linux page-cache thrashing |
+| **`Qwen3-235B-A22B-Q4_K_M`** (`132.39 GiB`, `>RAM` NVMe spill) | **Moelith `sequential_k1`** (`io_uring` `O_DIRECT`) | **`0.240`** | **`~1.1 GiB` (0 engine)** | **`32.1 GiB`** | **`1.29×` faster than `mmap` at half the RAM & `0` VRAM** |
+| **`Qwen3-235B-A22B-Q4_K_M`** (`132.39 GiB`, `>RAM` NVMe spill) | **Moelith `coalesced_k8`** (`eps=0.0`) | `0.080` | `~1.1 GiB` | `32.1 GiB` | **Falsified (`NO-GO`):** `8/128` MoE touches `~31` unique experts at `K=8` (`4.02 GB/tok`) |
+| **`Qwen3-30B-A3B-Q4_K_M`** (`17.28 GiB`, RAM-resident) | `llama.cpp` vs Moelith (equal VRAM) | `78.4` vs `25.1` | `12–14 GiB` | — | Local DDR5 CPU GEMM (`60–80 GB/s`) beats PCIe tile shipping (`20–25 GB/s`) at `K=1` |
+
+**Bottom Line:** `O_DIRECT` + batched `io_uring` genuinely beats OS `mmap` for cold I/O, but fine-grained `8/128` MoE combinatorics cap `K=8` NVMe weight streaming at `~1.2–1.5 tok/s` speed-of-light on Gen4 NVMe. The verified `moelith-vtm` stack shines where sequential NVMe beats GPU compute (`100×`): **Multi-Agent KV-Prefix Paging** (`~75 ms` sequential load vs `~10 s` prefill recompute). See **[docs/POSTMORTEM.md](docs/POSTMORTEM.md)**.
 
 ---
 
@@ -62,6 +76,7 @@ python3 tests/parity/check_llamacpp_parity.py --gguf <MODEL_DIR>/Qwen3-4B-Q4_K_M
 
 ## Roadmap & Specs
 
+- **Empirical Post-Mortem:** [docs/POSTMORTEM.md](docs/POSTMORTEM.md)
 - **Master Plan:** [docs/MASTER_PLAN.md](docs/MASTER_PLAN.md)
 - **RFCs (`0001`–`0006`):** [docs/rfcs/](docs/rfcs/)
 - **Benchmarks & Parity Policy:** [docs/benchmarks/README.md](docs/benchmarks/README.md)

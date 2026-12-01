@@ -13,11 +13,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/moelith/moelith"
-description = "Frontier tiered Mixture-of-Experts (MoE) inference engine for consumer hardware"
+repository = "https://github.com/RaveAgainstTheMachine/Moelith"
+description = "Reference Rust + CUDA + io_uring tiered Mixture-of-Experts (MoE) inference engine and empirical NVMe/coalescing study"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

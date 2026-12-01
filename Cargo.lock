@@ -218,11 +218,11 @@ dependencies = [
 
 [[package]]
 name = "moelith-core"
-version = "0.6.1"
+version = "0.6.2"
 
 [[package]]
 name = "moelith-format"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "fancy-regex",
  "minijinja",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "moelith-kernels"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "bytemuck",
  "cc",
@@ -246,28 +246,28 @@ dependencies = [
 
 [[package]]
 name = "moelith-kv"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "moelith-core",
 ]
 
 [[package]]
 name = "moelith-mesh"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "moelith-core",
 ]
 
 [[package]]
 name = "moelith-router"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "moelith-core",
 ]
 
 [[package]]
 name = "moelith-server"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "moelith-core",
  "moelith-format",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "moelith-spec"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "moelith-core",
  "moelith-format",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "moelith-vtm"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "io-uring",
  "libc",
